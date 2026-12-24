@@ -11,6 +11,7 @@ Includes:
 
 from __future__ import annotations
 
+import concurrent.futures
 import gc
 import json
 import os
@@ -94,7 +95,12 @@ def train_stage1(
     cores: int | None = None,
     agents_per_worker: int | None = None,
     device: str = "auto",
-    total_steps: int = 50_000,
+    total_steps: int | None = 50_000,
+    max_iterations: int | None = None,
+    max_runtime_min: float | None = None,
+    stop_on_first_completion: bool = False,
+    target_pb_seconds: float | None = None,
+    patience_iters: int | None = None,
     rollout_len: int = 64,
     episode_max_frames: int = 1800,
     action_repeat: int = 2,
@@ -104,26 +110,48 @@ def train_stage1(
     resume: str | None = None,
     no_caffeinate: bool = False,
     seed: int = 42,
-    curate_every_iters: int = 2,
+    curate_every_iters: int = 20,
 ) -> dict[str, Any]:
-    """Run Stage 1 PPO + RND + Go-Explore training."""
+    """Run Stage 1 PPO + RND + Go-Explore training with multi-condition stop rules."""
     console = Console()
     sync_game_project(force=False)
     CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
     np.random.seed(seed)
 
+    # Normalize optional stop limits (<= 0 means unlimited)
+    step_limit = total_steps if (total_steps is not None and total_steps > 0) else None
+    iter_limit = max_iterations if (max_iterations is not None and max_iterations > 0) else None
+    runtime_limit_s = (max_runtime_min * 60.0) if (max_runtime_min is not None and max_runtime_min > 0) else None
+    target_frames = (target_pb_seconds * 60.0) if (target_pb_seconds is not None and target_pb_seconds > 0) else None
+    patience_limit = patience_iters if (patience_iters is not None and patience_iters > 0) else None
+
     n_workers = resolve_num_workers(preset, cores)
     rec_mode, rec_apw = load_recommended_config()
     apw = agents_per_worker or rec_apw
     eff_mode, rollout_dev, train_dev = _resolve_devices(device if device != "auto" else rec_mode)
 
-    # Bound worker count for short smoke tests only if user explicitly passed cores
+    stop_desc = []
+    if step_limit is not None:
+        stop_desc.append(f"steps={step_limit:,}")
+    if iter_limit is not None:
+        stop_desc.append(f"iters={iter_limit}")
+    if runtime_limit_s is not None:
+        stop_desc.append(f"runtime={max_runtime_min:.2f}m")
+    if stop_on_first_completion:
+        stop_desc.append("first_completion")
+    if target_frames is not None:
+        stop_desc.append(f"target={target_pb_seconds:.2f}s")
+    if patience_limit is not None:
+        stop_desc.append(f"patience={patience_limit}")
+    if not stop_desc:
+        stop_desc.append("until_stopped")
+
     console.print(
         f"[bold green]Stage 1 PPO Training[/] | preset=[cyan]{preset}[/] "
         f"workers=[cyan]{n_workers}[/]x{apw}={n_workers * apw} agents | "
         f"device=[cyan]{eff_mode}[/] (rollout={rollout_dev}, train={train_dev}) | "
-        f"RAM cap={max_ram_gb:.1f} GB"
+        f"RAM cap={max_ram_gb:.1f} GB | stop=[yellow]{', '.join(stop_desc)}[/]"
     )
 
     level_map = LevelMap()
@@ -166,6 +194,7 @@ def train_stage1(
         console.print(f"[yellow]Resumed from {ckpt_path} at step {start_step:,}, iter {iteration}[/]")
 
     stop_requested = False
+    stop_reason: str | None = None
 
     def _handle_sigint(signum: int, frame: Any) -> None:
         nonlocal stop_requested
@@ -176,14 +205,22 @@ def train_stage1(
     caff_proc = None if no_caffeinate else _start_caffeinate()
 
     global_step = start_step
+    session_iters = 0
+    no_improve_iters = 0
+    session_prev_best_prog = best_progress
+    session_prev_best_cf = best_completion_frames
+    session_completed_any = False
+
     gamma = 0.99
     gae_lambda = 0.95
     clip_coef = 0.2
-    ent_coef = 0.02
+    ent_coef = 0.008
     vf_coef = 0.5
     rnd_coef = 0.2
     ppo_epochs = 3
     minibatch_size = 512
+
+    t_train_start = time.perf_counter()
 
     def _save_ckpt(path: Path) -> None:
         tmp = path.with_suffix(".pt.tmp")
@@ -201,13 +238,45 @@ def train_stage1(
                 "preset": preset,
                 "workers": n_workers,
                 "agents_per_worker": apw,
+                "session_elapsed_s": round(time.perf_counter() - t_train_start, 2),
+                "saved_at": time.time(),
             },
             tmp,
         )
         tmp.replace(path)
 
-    t_train_start = time.perf_counter()
     completions_total = 0
+    curate_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    pending_curation_futs: list[concurrent.futures.Future] = []
+
+    def _reap_curation(wait_all: bool = False) -> int:
+        nonlocal best_progress, best_completion_frames
+        done_count = 0
+        still_running: list[concurrent.futures.Future] = []
+        for fut in pending_curation_futs:
+            if wait_all or fut.done():
+                try:
+                    res_c = fut.result()
+                except Exception as exc:
+                    console.print(f"  [red]Curation error:[/] {exc}")
+                    res_c = None
+                if res_c is not None:
+                    done_count += 1
+                    ent_meta = res_c["entry"]
+                    if ent_meta["max_progress_pct"] > best_progress:
+                        best_progress = ent_meta["max_progress_pct"]
+                    if ent_meta["completed"] and ent_meta["completion_frames"] is not None:
+                        cf = int(ent_meta["completion_frames"])
+                        if best_completion_frames is None or cf < best_completion_frames:
+                            best_completion_frames = cf
+                    console.print(
+                        f"  [magenta]Curated[/] {ent_meta['run_id']} "
+                        f"prog={ent_meta['max_progress_pct']:.1f}% tags={ent_meta['tags']}"
+                    )
+            else:
+                still_running.append(fut)
+        pending_curation_futs[:] = still_running
+        return done_count
 
     try:
         with GodotVecEnv(
@@ -222,7 +291,11 @@ def train_stage1(
             obs = env.reset_all()
             n_envs = env.num_envs
 
-            while global_step < total_steps and not stop_requested:
+            # Pre-check if step limit already reached on resume
+            if step_limit is not None and global_step >= step_limit:
+                stop_reason = "total_steps"
+
+            while stop_reason is None and not stop_requested:
                 t_iter = time.perf_counter()
                 env.action_repeat = cur_action_repeat
 
@@ -340,23 +413,25 @@ def train_stage1(
                     ):
                         last_best_ep = ep
 
-                # Curate completions, anomaly hints, and periodic milestones
+                # Reap any completed background curation jobs without stalling the 14 workers
+                curated_count = _reap_curation(wait_all=False)
+
+                # Submit completions, new PBs, anomaly hints, and periodic milestones asynchronously
                 if finished_this_iter:
                     candidates = sorted(
                         finished_this_iter,
                         key=lambda e: (0 if e["completed"] else 1, e["frames"] if e["completed"] else 10**9, -e["max_progress_pct"]),
                     )
                     to_check: list[tuple[dict[str, Any], list[str]]] = []
-                    # Always check best finished run of iteration
                     best_ep = candidates[0]
                     is_milestone = (iteration % max(1, curate_every_iters) == 0)
-                    extra = ["milestone"] if is_milestone else []
-                    if (
+                    is_high_prio = (
                         best_ep["completed"]
                         or best_ep["max_progress_pct"] > best_progress + 0.5
                         or best_ep["anomaly_hint"]
-                        or is_milestone
-                    ):
+                    )
+                    extra = ["milestone"] if is_milestone else []
+                    if is_high_prio or (is_milestone and len(pending_curation_futs) < 2):
                         to_check.append((best_ep, extra))
                     for ep in candidates[1:]:
                         if ep["completed"] or ep["anomaly_hint"]:
@@ -365,26 +440,19 @@ def train_stage1(
                                 break
 
                     for ep, extra in to_check:
-                        res_c = curator.evaluate_and_curate(
-                            ep["actions"],
-                            iteration=iteration,
-                            source="train",
-                            extra_tags=extra,
-                            max_verify_frames=episode_max_frames,
-                        )
-                        if res_c is not None:
-                            curated_count += 1
-                            ent_meta = res_c["entry"]
-                            if ent_meta["max_progress_pct"] > best_progress:
-                                best_progress = ent_meta["max_progress_pct"]
-                            if ent_meta["completed"] and ent_meta["completion_frames"] is not None:
-                                cf = int(ent_meta["completion_frames"])
-                                if best_completion_frames is None or cf < best_completion_frames:
-                                    best_completion_frames = cf
-                            console.print(
-                                f"  [magenta]Curated[/] {ent_meta['run_id']} "
-                                f"prog={ent_meta['max_progress_pct']:.1f}% tags={ent_meta['tags']}"
+                        pending_curation_futs.append(
+                            curate_exec.submit(
+                                curator.evaluate_and_curate,
+                                list(ep["actions"]),
+                                iteration,
+                                "train",
+                                extra,
+                                "",
+                                False,
+                                True,
+                                episode_max_frames,
                             )
+                        )
 
                 # RAM safeguard
                 rss_gb = _total_rss_gb()
@@ -400,11 +468,48 @@ def train_stage1(
                     _save_ckpt(CHECKPOINTS_DIR / f"ckpt_it{iteration:04d}.pt")
                     _prune_checkpoints(CHECKPOINTS_DIR, keep_recent=3)
 
+                # Track improvement for patience condition
+                session_iters += 1
+                if iter_completions > 0:
+                    session_completed_any = True
+                improved_this_iter = (best_progress > session_prev_best_prog + 0.05) or (
+                    best_completion_frames is not None
+                    and (session_prev_best_cf is None or best_completion_frames < session_prev_best_cf)
+                )
+                if improved_this_iter:
+                    no_improve_iters = 0
+                    session_prev_best_prog = best_progress
+                    session_prev_best_cf = best_completion_frames
+                else:
+                    no_improve_iters += 1
+
+                elapsed_now = time.perf_counter() - t_train_start
+                # Evaluate multi-condition "first-hit wins" stop rules
+                if stop_requested:
+                    stop_reason = "manual_stop"
+                elif runtime_limit_s is not None and elapsed_now >= runtime_limit_s:
+                    stop_reason = "max_runtime"
+                elif iter_limit is not None and session_iters >= iter_limit:
+                    stop_reason = "max_iterations"
+                elif step_limit is not None and global_step >= step_limit:
+                    stop_reason = "total_steps"
+                elif stop_on_first_completion and session_completed_any:
+                    stop_reason = "first_completion"
+                elif (
+                    target_frames is not None
+                    and best_completion_frames is not None
+                    and best_completion_frames <= target_frames
+                ):
+                    stop_reason = "target_pb"
+                elif patience_limit is not None and no_improve_iters >= patience_limit:
+                    stop_reason = "patience"
+
                 dt = max(1e-6, time.perf_counter() - t_iter)
                 fps = (rollout_len * n_envs * cur_action_repeat) / dt
                 metric = {
                     "ts": time.time(),
                     "iteration": iteration,
+                    "session_iter": session_iters,
                     "global_step": global_step,
                     "fps": round(fps, 1),
                     "mean_reward": round(float(rew_buf.mean()), 4),
@@ -423,16 +528,26 @@ def train_stage1(
                     "rss_gb": round(rss_gb, 2),
                     "device": eff_mode,
                     "workers": n_workers,
+                    "no_improve_iters": no_improve_iters,
+                    "stop_reason": stop_reason,
                 }
                 with METRICS_PATH.open("a", encoding="utf-8") as mf:
                     mf.write(json.dumps(metric) + "\n")
 
+                step_target = f"{step_limit:,}" if step_limit is not None else "∞"
                 console.print(
-                    f"[cyan]it {iteration:03d}[/] step={global_step:,}/{total_steps:,} "
+                    f"[cyan]it {iteration:03d}[/] step={global_step:,}/{step_target} "
                     f"fps={fps:,.0f} rew={metric['mean_reward']:+.3f} "
                     f"best={best_progress:.1f}% arch={len(env.archive.cells)} "
                     f"rep={cur_action_repeat} rss={rss_gb:.1f}GB"
+                    + (f" [yellow]stop={stop_reason}[/]" if stop_reason else "")
                 )
+
+            if stop_reason is None and stop_requested:
+                stop_reason = "manual_stop"
+
+            # Drain pending async curation jobs before saving final_run so index.json stays race-free
+            _reap_curation(wait_all=True)
 
             # Save final_run snapshot (use best finished ep or current agent 0 action history)
             final_actions = last_best_ep["actions"] if last_best_ep else env.ep_actions[0]
@@ -448,6 +563,7 @@ def train_stage1(
                 )
             _save_ckpt(CHECKPOINTS_DIR / "latest.pt")
     finally:
+        curate_exec.shutdown(wait=True)
         signal.signal(signal.SIGINT, prev_handler)
         if caff_proc is not None:
             try:
@@ -459,6 +575,7 @@ def train_stage1(
     elapsed = time.perf_counter() - t_train_start
     return {
         "iterations": iteration,
+        "session_iterations": session_iters,
         "global_step": global_step,
         "best_progress_pct": round(best_progress, 2),
         "best_completion_frames": best_completion_frames,
@@ -467,6 +584,7 @@ def train_stage1(
         "workers": n_workers,
         "agents_per_worker": apw,
         "elapsed_s": round(elapsed, 2),
-        "stopped_early": stop_requested,
+        "stopped_early": stop_requested or (stop_reason not in (None, "total_steps", "max_iterations")),
+        "stop_reason": stop_reason or "completed",
         "checkpoint": str(CHECKPOINTS_DIR / "latest.pt"),
     }

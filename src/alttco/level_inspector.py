@@ -465,6 +465,12 @@ class LevelMap:
         oy, ox = np.meshgrid(np.arange(-2, 3), np.arange(-2, 3), indexing="ij")
         self._patch_ox = ox.ravel().astype(np.int32)
         self._patch_oy = oy.ravel().astype(np.int32)
+        # Precompute float32 solid grid and (8, 16) raycast step offsets for vectorized obs
+        self._solid_f32 = self.solid.astype(np.float32)
+        steps = np.arange(1, 17, dtype=np.float32) * 4.0  # (16,)
+        self._ray_ox = self.RAY_DIRS[:, 0:1] * steps[None, :]  # (8, 16)
+        self._ray_oy = self.RAY_DIRS[:, 1:2] * steps[None, :]  # (8, 16)
+        self._inv_tile_size = np.float32(1.0 / TILE_SIZE)
 
     def world_to_grid(self, x: float, y: float) -> tuple[int, int]:
         cx = math.floor(x / TILE_SIZE)
@@ -502,6 +508,32 @@ class LevelMap:
             base[oob] += np.hypot(clamped_wx - xs[oob], clamped_wy - ys[oob]).astype(np.float32)
         return base
 
+    def query_dist_and_grad_batch(
+        self, xs: np.ndarray, ys: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Vectorized (dist_px, grad_x, grad_y) with smooth Euclidean fallback for OOB."""
+        gx = np.floor(xs * self._inv_tile_size).astype(np.int32) - self.min_cx
+        gy = np.floor(ys * self._inv_tile_size).astype(np.int32) - self.min_cy
+        cgx = np.clip(gx, 0, self.width - 1)
+        cgy = np.clip(gy, 0, self.height - 1)
+        dist = self.dist_px[cgy, cgx].copy()
+        gdx = self.grad_x[cgy, cgx].copy()
+        gdy = self.grad_y[cgy, cgx].copy()
+        oob = (gx != cgx) | (gy != cgy)
+        if np.any(oob):
+            clamped_wx = (cgx[oob] + self.min_cx + 0.5) * TILE_SIZE
+            clamped_wy = (cgy[oob] + self.min_cy + 0.5) * TILE_SIZE
+            dx = clamped_wx - xs[oob]
+            dy = clamped_wy - ys[oob]
+            extra = np.hypot(dx, dy).astype(np.float32)
+            dist[oob] += extra
+            nz = extra > 1e-6
+            if np.any(nz):
+                idx = np.nonzero(oob)[0][nz]
+                gdx[idx] = dx[nz] / extra[nz]
+                gdy[idx] = dy[nz] / extra[nz]
+        return dist, gdx, gdy
+
     def is_solid(self, x: float, y: float) -> bool:
         gx, gy = self.world_to_grid(x, y)
         if gx < 0 or gx >= self.width or gy < 0 or gy >= self.height:
@@ -518,7 +550,7 @@ class LevelMap:
         states: list[dict[str, Any]],
         active_tile_maps: list[dict[int, float]] | None = None,
     ) -> np.ndarray:
-        """Build (N, 66) float32 specialist observation vectors for N agents.
+        """Vectorized (N, 66) float32 specialist observation builder for N agents.
 
         Layout (66 floats):
           0..1  : normalized (x, y)
@@ -532,85 +564,99 @@ class LevelMap:
         """
         n = len(states)
         obs = np.zeros((n, OBS_DIM), dtype=np.float32)
+        if n == 0:
+            return obs
 
-        x_span = max(1.0, self.wb_right - self.wb_left)
+        x_span_half = max(0.5, 0.5 * (self.wb_right - self.wb_left))
         x_mid = 0.5 * (self.wb_left + self.wb_right)
-        y_span = 3200.0
+        inv_spawn_dist = 1.0 / max(1.0, self.spawn_dist_px)
 
-        for i, st in enumerate(states):
-            x = float(st["x"])
-            y = float(st["y"])
-            vx = float(st["vx"])
-            vy = float(st["vy"])
-            is_frozen = bool(st["is_frozen"])
-            ft_left = float(st.get("freeze_time_left", 0.0))
-            ft_norm = ft_left / (5.0 if is_frozen else 15.0)
+        xs = np.fromiter((st["x"] for st in states), dtype=np.float32, count=n)
+        ys = np.fromiter((st["y"] for st in states), dtype=np.float32, count=n)
+        vxs = np.fromiter((st["vx"] for st in states), dtype=np.float32, count=n)
+        vys = np.fromiter((st["vy"] for st in states), dtype=np.float32, count=n)
+        is_frozen = np.fromiter((1.0 if st["is_frozen"] else 0.0 for st in states), dtype=np.float32, count=n)
+        ft_left = np.fromiter((st.get("freeze_time_left", 0.0) for st in states), dtype=np.float32, count=n)
+        ft_denom = np.where(is_frozen > 0.5, 5.0, 15.0).astype(np.float32)
 
-            dpx, gdx, gdy = self.query_dist_and_grad(x, y)
-            prog = self.progress_pct(dpx) / 100.0
+        obs[:, 0] = (xs - x_mid) / x_span_half
+        obs[:, 1] = (ys + 1500.0) / 1600.0
+        obs[:, 2] = vxs * (1.0 / 200.0)
+        obs[:, 3] = vys * (1.0 / 500.0)
+        obs[:, 4] = np.fromiter((st.get("facing_dir", 1) for st in states), dtype=np.float32, count=n)
+        obs[:, 5] = np.fromiter((st.get("slide_dir", 1) for st in states), dtype=np.float32, count=n)
+        obs[:, 6] = np.fromiter((1.0 if st.get("on_floor", False) else 0.0 for st in states), dtype=np.float32, count=n)
+        obs[:, 7] = np.fromiter((1.0 if st.get("on_wall", False) else 0.0 for st in states), dtype=np.float32, count=n)
+        obs[:, 8] = is_frozen
+        obs[:, 9] = np.fromiter((1.0 if st.get("can_release_jump", False) else 0.0 for st in states), dtype=np.float32, count=n)
+        obs[:, 10] = np.fromiter((1.0 if st.get("in_fireplace", False) else 0.0 for st in states), dtype=np.float32, count=n)
+        obs[:, 11] = np.clip(ft_left / ft_denom, 0.0, 1.0)
+        obs[:, 12] = np.clip(
+            np.fromiter((st.get("coyote_timer", 0.0) for st in states), dtype=np.float32, count=n) * 10.0,
+            0.0,
+            1.0,
+        )
+        obs[:, 13] = np.clip(
+            np.fromiter((st.get("jump_buffer_timer", 0.0) for st in states), dtype=np.float32, count=n) * 10.0,
+            0.0,
+            1.0,
+        )
 
-            obs[i, 0] = (x - x_mid) / (x_span * 0.5)
-            obs[i, 1] = (y - (-1500.0)) / (y_span * 0.5)
-            obs[i, 2] = vx / 200.0
-            obs[i, 3] = vy / 500.0
-            obs[i, 4] = float(st.get("facing_dir", 1))
-            obs[i, 5] = float(st.get("slide_dir", 1))
-            obs[i, 6] = 1.0 if st.get("on_floor", False) else 0.0
-            obs[i, 7] = 1.0 if st.get("on_wall", False) else 0.0
-            obs[i, 8] = 1.0 if is_frozen else 0.0
-            obs[i, 9] = 1.0 if st.get("can_release_jump", False) else 0.0
-            obs[i, 10] = 1.0 if st.get("in_fireplace", False) else 0.0
-            obs[i, 11] = max(0.0, min(1.0, ft_norm))
-            obs[i, 12] = max(0.0, min(1.0, float(st.get("coyote_timer", 0.0)) / 0.1))
-            obs[i, 13] = max(0.0, min(1.0, float(st.get("jump_buffer_timer", 0.0)) / 0.1))
-            obs[i, 14] = dpx / max(1.0, self.spawn_dist_px)
-            obs[i, 15] = gdx
-            obs[i, 16] = gdy
-            obs[i, 17] = prog
+        dpx, gdx, gdy = self.query_dist_and_grad_batch(xs, ys)
+        obs[:, 14] = dpx * inv_spawn_dist
+        obs[:, 15] = gdx
+        obs[:, 16] = gdy
+        obs[:, 17] = np.clip(1.0 - dpx * inv_spawn_dist, 0.0, 1.0)
 
-            tile_map = active_tile_maps[i] if active_tile_maps is not None else st.get("active_tiles", {})
-            base = 18
-            for tname in SPECIAL_TYPE_ORDER:
-                xy = self.special_xy[tname]
-                if len(xy) > 0:
-                    dx_arr = xy[:, 0] - x
-                    dy_arr = xy[:, 1] - y
-                    d2 = dx_arr * dx_arr + dy_arr * dy_arr
-                    j = int(np.argmin(d2))
-                    obs[i, base] = float(np.clip(dx_arr[j] / 128.0, -1.0, 1.0))
-                    obs[i, base + 1] = float(np.clip(dy_arr[j] / 128.0, -1.0, 1.0))
-                    tid = int(self.special_id[tname][j])
-                    # Active state: normalized remaining timer/progress if animating, else 0
-                    obs[i, base + 2] = float(tile_map.get(tid, 0.0)) if isinstance(tile_map, dict) else 0.0
-                base += 3
+        # Nearest special tiles x 5 types (vectorized across all N agents)
+        tile_maps = (
+            active_tile_maps
+            if active_tile_maps is not None
+            else [st.get("active_tiles", {}) for st in states]
+        )
+        any_active = any(bool(tm) for tm in tile_maps)
+        base = 18
+        for tname in SPECIAL_TYPE_ORDER:
+            xy = self.special_xy[tname]
+            if len(xy) > 0:
+                dx_mat = xy[None, :, 0] - xs[:, None]
+                dy_mat = xy[None, :, 1] - ys[:, None]
+                j = np.argmin(dx_mat * dx_mat + dy_mat * dy_mat, axis=1)
+                row_idx = np.arange(n)
+                obs[:, base] = np.clip(dx_mat[row_idx, j] * (1.0 / 128.0), -1.0, 1.0)
+                obs[:, base + 1] = np.clip(dy_mat[row_idx, j] * (1.0 / 128.0), -1.0, 1.0)
+                if any_active:
+                    ids = self.special_id[tname]
+                    for i in range(n):
+                        tm = tile_maps[i]
+                        if tm:
+                            tid = int(ids[j[i]])
+                            if tid in tm:
+                                obs[i, base + 2] = float(tm[tid])
+            base += 3
 
-            # 5x5 local solid neighborhood
-            gx, gy = self.world_to_grid(x, y)
-            px = gx + self._patch_ox
-            py = gy + self._patch_oy
-            valid = (px >= 0) & (px < self.width) & (py >= 0) & (py < self.height)
-            patch = np.zeros(25, dtype=np.float32)
-            patch[valid] = self.solid[py[valid], px[valid]].astype(np.float32)
-            obs[i, 33:58] = patch
+        # 5x5 local solid neighborhood (N, 25)
+        gx = np.floor(xs * self._inv_tile_size).astype(np.int32) - self.min_cx
+        gy = np.floor(ys * self._inv_tile_size).astype(np.int32) - self.min_cy
+        px = gx[:, None] + self._patch_ox[None, :]
+        py = gy[:, None] + self._patch_oy[None, :]
+        valid = (px >= 0) & (px < self.width) & (py >= 0) & (py < self.height)
+        cpx = np.clip(px, 0, self.width - 1)
+        cpy = np.clip(py, 0, self.height - 1)
+        obs[:, 33:58] = np.where(valid, self._solid_f32[cpy, cpx], 0.0)
 
-            # 8 radial raycasts (step 4px up to 64px)
-            max_steps = 16
-            step_px = 4.0
-            for r in range(8):
-                rdx = float(self.RAY_DIRS[r, 0])
-                rdy = float(self.RAY_DIRS[r, 1])
-                hit = float(max_steps)
-                for s in range(1, max_steps + 1):
-                    wx = x + rdx * s * step_px
-                    wy = y + rdy * s * step_px
-                    if wx <= self.wb_left or wx >= self.wb_right:
-                        hit = float(s)
-                        break
-                    cgx = math.floor(wx / TILE_SIZE) - self.min_cx
-                    cgy = math.floor(wy / TILE_SIZE) - self.min_cy
-                    if 0 <= cgx < self.width and 0 <= cgy < self.height and self.solid[cgy, cgx]:
-                        hit = float(s)
-                        break
-                obs[i, 58 + r] = hit / float(max_steps)
+        # 8 radial raycasts x 16 steps (N, 8, 16)
+        wx = xs[:, None, None] + self._ray_ox[None, :, :]
+        wy = ys[:, None, None] + self._ray_oy[None, :, :]
+        oob_x = (wx <= self.wb_left) | (wx >= self.wb_right)
+        rgx = np.floor(wx * self._inv_tile_size).astype(np.int32) - self.min_cx
+        rgy = np.floor(wy * self._inv_tile_size).astype(np.int32) - self.min_cy
+        in_grid = (rgx >= 0) & (rgx < self.width) & (rgy >= 0) & (rgy < self.height)
+        crgx = np.clip(rgx, 0, self.width - 1)
+        crgy = np.clip(rgy, 0, self.height - 1)
+        hit = oob_x | (in_grid & (self.solid[crgy, crgx] != 0))
+        any_hit = np.any(hit, axis=2)
+        first_step = np.where(any_hit, np.argmax(hit, axis=2) + 1, 16)
+        obs[:, 58:66] = first_step.astype(np.float32) * (1.0 / 16.0)
 
         return obs

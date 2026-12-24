@@ -67,7 +67,13 @@ def cmd_train(
     cores: Optional[int] = typer.Option(None, help="Explicit CPU core count"),
     agents_per_worker: Optional[int] = typer.Option(None, help="SubViewport agents per Godot worker"),
     device: str = typer.Option("auto", help="Compute mode: auto|cpu|hybrid|mps"),
-    total_steps: int = typer.Option(50_000, help="Total physics frames to collect"),
+    total_steps: int = typer.Option(50_000, help="Total physics frames (0 = unlimited)"),
+    max_iterations: Optional[int] = typer.Option(None, help="Max PPO iterations this session"),
+    max_runtime_min: Optional[float] = typer.Option(None, help="Max wall-clock runtime in minutes"),
+    stop_on_first_completion: bool = typer.Option(False, help="Stop on first verified completion"),
+    target_pb_seconds: Optional[float] = typer.Option(None, help="Stop once completion <= target seconds"),
+    patience_iters: Optional[int] = typer.Option(None, help="Stop after N iterations with no PB gain"),
+    until_stopped: bool = typer.Option(False, help="Ignore default step cap (run until stop condition or Ctrl+C)"),
     rollout_len: int = typer.Option(64, help="Rollout steps per PPO iteration"),
     episode_max_frames: int = typer.Option(1800, help="Max physics frames per episode"),
     action_repeat: int = typer.Option(2, help="Initial action repeat (unlocks 1 on completion)"),
@@ -78,12 +84,18 @@ def cmd_train(
     seed: int = typer.Option(42, help="RNG seed"),
 ) -> None:
     """Run Stage 1 parallel PPO + RND curiosity + Go-Explore training."""
+    eff_steps: int | None = None if (until_stopped or total_steps <= 0) else total_steps
     summary = train_stage1(
         preset=preset,
         cores=cores,
         agents_per_worker=agents_per_worker,
         device=device,
-        total_steps=total_steps,
+        total_steps=eff_steps,
+        max_iterations=max_iterations,
+        max_runtime_min=max_runtime_min,
+        stop_on_first_completion=stop_on_first_completion,
+        target_pb_seconds=target_pb_seconds,
+        patience_iters=patience_iters,
         rollout_len=rollout_len,
         episode_max_frames=episode_max_frames,
         action_repeat=action_repeat,
@@ -99,7 +111,10 @@ def cmd_train(
 @app.command("polish")
 def cmd_polish(
     replay: Optional[Path] = typer.Option(None, help="Seed replay JSON (defaults to best in runs/index.json)"),
-    generations: int = typer.Option(20, help="Number of evolutionary generations"),
+    generations: int = typer.Option(20, help="Max evolutionary generations (0 = unlimited)"),
+    max_runtime_min: Optional[float] = typer.Option(None, help="Max wall-clock runtime in minutes"),
+    patience_gens: Optional[int] = typer.Option(None, help="Stop after N generations with no improvement"),
+    target_seconds: Optional[float] = typer.Option(None, help="Stop once completion <= target seconds"),
     population: int = typer.Option(24, help="Mutated candidates per generation"),
     preset: str = typer.Option(DEFAULT_PRESET, help="Core preset: max|balanced|quiet"),
     cores: Optional[int] = typer.Option(None, help="Explicit CPU core override"),
@@ -110,6 +125,9 @@ def cmd_polish(
     summary = polish_replay(
         replay_path=replay,
         generations=generations,
+        max_runtime_min=max_runtime_min,
+        patience_gens=patience_gens,
+        target_seconds=target_seconds,
         population=population,
         preset=preset,
         cores=cores,
@@ -162,14 +180,38 @@ def cmd_render_single(
 
 @render_app.command("montage")
 def cmd_render_montage(
-    replays: list[Path] = typer.Argument(..., help="Replay JSON files in progression order"),
+    replays: Optional[list[Path]] = typer.Argument(None, help="Replay JSON files in progression order"),
     output: Path = typer.Option(RENDERS_DIR / "montage.mp4", "-o", "--output", help="Output MP4 path"),
     hud: bool = typer.Option(True, "--hud/--no-hud", help="Toggle AI/TAS HUD overlay"),
     max_frames_per_clip: int = typer.Option(0, help="Optional cap per clip"),
+    auto_progression: bool = typer.Option(False, help="Auto-select chronological PB progression from runs/index.json"),
 ) -> None:
     """Render a Progression Montage concatenating multiple replays to 1080p60 MP4."""
+    from .config import RUNS_DIR, RUNS_INDEX_PATH
+    from .replay import load_index
+
+    chosen: list[Path] = list(replays or [])
+    if auto_progression or not chosen:
+        idx = load_index(RUNS_INDEX_PATH)
+        all_runs = sorted(idx.get("runs", []), key=lambda r: float(r.get("created_at", 0.0)))
+        prio_tags = {"pb_progress", "first_completion", "pb_fastest", "polished", "final_run"}
+        picks = [r for r in all_runs if set(r.get("tags", [])) & prio_tags]
+        if not picks:
+            picks = all_runs
+        # Sample up to 8 evenly spaced chronological progression clips
+        if len(picks) > 8:
+            step = (len(picks) - 1) / 7.0
+            picks = [picks[round(i * step)] for i in range(8)]
+        chosen = [RUNS_DIR / Path(r["file"]).name for r in picks if (RUNS_DIR / Path(r["file"]).name).exists()]
+        console.print(f"[cyan]Auto-selected {len(chosen)} progression clips for montage.[/]")
+
+    if not chosen:
+        console.print("[red]No replays available to build montage.[/]")
+        raise typer.Exit(1)
+
+    console.print(f"[cyan]Rendering montage ({len(chosen)} clips) -> {output}...[/]")
     info = render_montage(
-        replay_paths=replays,
+        replay_paths=chosen,
         output_mp4=output,
         hud=hud,
         max_frames_per_clip=max_frames_per_clip,

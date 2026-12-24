@@ -1,0 +1,1201 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ALTTCO TAS Control Center</title>
+<style>
+  :root {
+    --bg: #080c18;
+    --bg2: #0d1426;
+    --panel: #121a30;
+    --panel2: #0f162a;
+    --border: #243255;
+    --text: #e6eefc;
+    --muted: #8ea0c6;
+    --accent: #38bdf8;
+    --accent2: #818cf8;
+    --good: #34d399;
+    --warn: #fbbf24;
+    --bad: #fb7185;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+  }
+
+  /* Top Persistent Telemetry & Job Bar */
+  .topbar {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 10px 18px;
+    background: var(--bg2);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .brand { font-size: 15px; font-weight: 700; letter-spacing: 0.4px; white-space: nowrap; }
+  .brand span { color: var(--accent); }
+  .telem-group { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .pill strong { color: var(--text); font-weight: 600; }
+  .pill.running { border-color: var(--accent); color: var(--accent); background: rgba(56,189,248,0.12); }
+  .pill.stopping { border-color: var(--warn); color: var(--warn); background: rgba(251,191,36,0.12); }
+  .pill.good { border-color: rgba(52,211,153,0.45); color: var(--good); }
+  .pill.bad { border-color: rgba(251,113,133,0.45); color: var(--bad); }
+  .spacer { flex: 1; }
+  .preset-bar button {
+    background: var(--panel);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 10px;
+    margin-left: 4px;
+    cursor: pointer;
+    font-size: 11px;
+  }
+  .preset-bar button.active {
+    background: var(--accent);
+    color: #041121;
+    border-color: var(--accent);
+    font-weight: 700;
+  }
+
+  /* Navigation Tabs */
+  .tabs {
+    display: flex;
+    gap: 4px;
+    padding: 8px 18px 0 18px;
+    background: var(--bg2);
+    border-bottom: 1px solid var(--border);
+  }
+  .tab-btn {
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid transparent;
+    border-bottom: none;
+    padding: 8px 14px;
+    border-radius: 8px 8px 0 0;
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 12px;
+  }
+  .tab-btn:hover { color: var(--text); }
+  .tab-btn.active {
+    background: var(--bg);
+    color: var(--accent);
+    border-color: var(--border);
+  }
+
+  /* Main Workspace */
+  .workspace {
+    flex: 1;
+    overflow-y: auto;
+    padding: 14px 18px;
+  }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+
+  .grid-overview {
+    display: grid;
+    grid-template-columns: 350px 1fr 370px;
+    gap: 14px;
+    min-height: 620px;
+  }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .grid-2-wide { display: grid; grid-template-columns: 460px 1fr; gap: 14px; }
+  @media (max-width: 1180px) {
+    .grid-overview, .grid-2, .grid-2-wide { grid-template-columns: 1fr; }
+  }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .card h2 {
+    margin: 0;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.7px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .stats-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .stat-box {
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 10px;
+  }
+  .stat-box .v { font-size: 19px; font-weight: 700; color: var(--accent); }
+  .stat-box .k { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  /* Forms */
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .form-row { display: flex; flex-direction: column; gap: 4px; }
+  .form-row.full { grid-column: 1 / -1; }
+  label { font-size: 11px; color: var(--muted); font-weight: 500; }
+  input, select {
+    background: #0a1020;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 9px;
+    font-size: 12px;
+    outline: none;
+  }
+  input:focus, select:focus { border-color: var(--accent); }
+  .check-row { display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 12px; color: var(--text); }
+  .check-row input { width: auto; }
+  details { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: var(--panel2); }
+  details summary { cursor: pointer; font-weight: 600; color: var(--muted); font-size: 12px; }
+  details[open] summary { margin-bottom: 10px; color: var(--text); }
+
+  /* Buttons */
+  .btn-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .btn {
+    padding: 7px 14px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--panel2);
+    color: var(--text);
+    font-weight: 600;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .btn:hover:not(:disabled) { filter: brightness(1.12); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary { background: var(--accent); color: #041121; border-color: var(--accent); }
+  .btn-good { background: var(--good); color: #041e15; border-color: var(--good); }
+  .btn-warn { background: var(--warn); color: #201503; border-color: var(--warn); }
+  .btn-danger { background: var(--bad); color: #26050c; border-color: var(--bad); }
+  .btn-sm { padding: 4px 9px; font-size: 11px; }
+
+  /* Lists & Tables */
+  .scroll-list { overflow-y: auto; max-height: 380px; }
+  .run-item {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    margin-bottom: 6px;
+    cursor: pointer;
+    background: var(--panel2);
+  }
+  .run-item:hover, .run-item.sel { border-color: var(--accent); background: #162344; }
+  .badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    margin-right: 4px;
+    background: #1d2a4d;
+    color: var(--muted);
+  }
+  .badge.done { background: rgba(52,211,153,0.18); color: var(--good); }
+  .badge.anom { background: rgba(251,113,133,0.18); color: var(--bad); }
+  .badge.pol { background: rgba(129,140,248,0.2); color: var(--accent2); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; }
+
+  canvas { width: 100%; background: #070b15; border: 1px solid var(--border); border-radius: 8px; }
+  .subtabs { display: flex; gap: 6px; }
+  .subtabs button { padding: 5px 10px; font-size: 11px; }
+  .subtabs button.active { background: var(--accent); color: #041121; border-color: var(--accent); }
+
+  /* Video Gallery */
+  .video-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
+  .video-card {
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .video-card.active { border-color: var(--accent); }
+
+  /* Multi-select run checklist */
+  .pick-list {
+    max-height: 200px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px;
+    background: #0a1020;
+  }
+  .pick-row { display: flex; align-items: center; gap: 8px; padding: 3px 4px; font-size: 11px; border-bottom: 1px solid rgba(36,50,85,0.4); }
+
+  /* Collapsible Bottom Log Drawer */
+  .log-drawer {
+    background: #060912;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+  }
+  .log-header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 16px;
+    background: var(--bg2);
+    cursor: pointer;
+    user-select: none;
+    font-size: 12px;
+  }
+  .log-body {
+    display: none;
+    height: 190px;
+    overflow-y: auto;
+    padding: 8px 16px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    line-height: 1.45;
+    color: #c5d3f0;
+    white-space: pre-wrap;
+  }
+  .log-drawer.open .log-body { display: block; }
+  .toast {
+    position: fixed;
+    top: 62px;
+    right: 20px;
+    padding: 9px 14px;
+    border-radius: 8px;
+    background: var(--panel);
+    border: 1px solid var(--accent);
+    color: var(--text);
+    font-size: 12px;
+    z-index: 999;
+    display: none;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+  }
+</style>
+</head>
+<body>
+
+<div class="toast" id="toast"></div>
+
+<!-- Persistent Top Telemetry & Active Job Bar -->
+<header class="topbar">
+  <div class="brand">ALTTCO <span>TAS</span> Control Center</div>
+  <div class="telem-group">
+    <div class="pill" id="jobPill">IDLE</div>
+    <button class="btn btn-warn btn-sm" id="topStopBtn" style="display:none;">Stop</button>
+    <button class="btn btn-danger btn-sm" id="topKillBtn" style="display:none;">Force Kill</button>
+    <div class="pill">CPU <strong id="tCpu">0.0 / 15</strong></div>
+    <div class="pill">RAM <strong id="tRam">0.0 / 16 GB</strong></div>
+    <div class="pill">FPS <strong id="tFps">—</strong></div>
+    <div class="pill" id="roPill">ALTTCO/ <strong>OK</strong></div>
+  </div>
+  <div class="spacer"></div>
+  <div class="preset-bar" id="presets">
+    <button data-preset="max">Max (14)</button>
+    <button data-preset="balanced">Balanced (10)</button>
+    <button data-preset="quiet">Quiet (6)</button>
+  </div>
+</header>
+
+<!-- Navigation Tabs -->
+<nav class="tabs">
+  <button class="tab-btn active" data-tab="overview">Overview &amp; Runs</button>
+  <button class="tab-btn" data-tab="train">Train</button>
+  <button class="tab-btn" data-tab="polish">Polish</button>
+  <button class="tab-btn" data-tab="render">Render &amp; Videos</button>
+  <button class="tab-btn" data-tab="system">System &amp; Benchmark</button>
+</nav>
+
+<main class="workspace">
+
+  <!-- TAB 1: OVERVIEW & RUNS -->
+  <section class="tab-pane active" id="tab-overview">
+    <div class="grid-overview">
+      <div class="card">
+        <h2>Status &amp; Curves</h2>
+        <div class="stats-grid" id="overviewStats"></div>
+        <h2>Best Progress %</h2>
+        <canvas id="chartProgress" width="320" height="165"></canvas>
+        <h2>Physics FPS &amp; Mean Reward</h2>
+        <canvas id="chartFps" width="320" height="145"></canvas>
+      </div>
+
+      <div class="card">
+        <h2>Level Map &amp; Trajectory Overlay <span id="mapCaption" style="font-weight:400;text-transform:none;"></span></h2>
+        <canvas id="mapCanvas" width="540" height="600" style="flex:1;min-height:420px;"></canvas>
+      </div>
+
+      <div class="card">
+        <h2>Curated Runs Browser</h2>
+        <div style="display:flex;gap:6px;">
+          <input id="searchQ" placeholder="Search run / tag..." style="flex:1;" />
+          <select id="tagFilter"><option value="">All tags</option></select>
+        </div>
+        <div class="scroll-list" id="runList" style="flex:1;max-height:290px;"></div>
+        <div class="btn-row">
+          <button class="btn btn-primary btn-sm" id="btnWatch" disabled>Watch</button>
+          <button class="btn btn-sm" id="btnSendPolish" disabled>Send to Polish</button>
+          <button class="btn btn-good btn-sm" id="btnSendRender" disabled>Render 1080p60</button>
+        </div>
+        <h2>Selected Run Anomalies</h2>
+        <div class="scroll-list" id="anomList" style="max-height:150px;font-size:11px;"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: TRAIN -->
+  <section class="tab-pane" id="tab-train">
+    <div class="grid-2-wide">
+      <div class="card">
+        <h2>Stage 1 Training (PPO + RND + Go-Explore)</h2>
+        <div class="form-grid">
+          <div class="form-row">
+            <label>Core Preset</label>
+            <select id="trPreset">
+              <option value="max">Max (14 cores)</option>
+              <option value="balanced">Balanced (10 cores)</option>
+              <option value="quiet">Quiet (6 cores)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>Explicit Cores (blank = preset)</label>
+            <input id="trCores" type="number" min="1" max="15" placeholder="auto" />
+          </div>
+          <div class="form-row">
+            <label>Compute Device</label>
+            <select id="trDevice">
+              <option value="auto">Auto (from benchmark)</option>
+              <option value="cpu">CPU</option>
+              <option value="hybrid">Hybrid (CPU + MPS)</option>
+              <option value="mps">Full MPS</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>Checkpoint / Resume</label>
+            <select id="trResume"><option value="">Fresh start (from scratch)</option></select>
+          </div>
+        </div>
+
+        <h2 style="margin-top:6px;">Stop Conditions (first-hit wins; blank = ignore)</h2>
+        <div class="form-grid">
+          <div class="form-row">
+            <label>Max Runtime (minutes)</label>
+            <input id="trMaxMin" type="number" step="0.5" min="0" placeholder="e.g. 30" />
+          </div>
+          <div class="form-row">
+            <label>Max Iterations (this session)</label>
+            <input id="trMaxIters" type="number" min="0" placeholder="e.g. 50" />
+          </div>
+          <div class="form-row">
+            <label>Max Total Steps</label>
+            <input id="trMaxSteps" type="number" min="0" placeholder="unlimited" />
+          </div>
+          <div class="form-row">
+            <label>Target PB Time (seconds)</label>
+            <input id="trTargetSec" type="number" step="0.5" min="0" placeholder="e.g. 25" />
+          </div>
+          <div class="form-row">
+            <label>No-Improvement Patience (iters)</label>
+            <input id="trPatience" type="number" min="0" placeholder="e.g. 40" />
+          </div>
+          <div class="form-row" style="justify-content:flex-end;">
+            <label class="check-row"><input id="trFirstComp" type="checkbox" /> Stop on First Completion</label>
+          </div>
+        </div>
+
+        <details>
+          <summary>Advanced Hyperparameters</summary>
+          <div class="form-grid">
+            <div class="form-row"><label>Agents / Worker (blank = auto)</label><input id="trApw" type="number" min="1" max="16" placeholder="auto" /></div>
+            <div class="form-row"><label>Rollout Length</label><input id="trRollout" type="number" min="8" value="64" /></div>
+            <div class="form-row"><label>Episode Max Frames</label><input id="trEpFrames" type="number" min="60" value="1800" /></div>
+            <div class="form-row"><label>Action Repeat (unlocks 1 on win)</label><input id="trActRep" type="number" min="1" max="8" value="2" /></div>
+            <div class="form-row"><label>Go-Explore Frontier Prob</label><input id="trFrontier" type="number" step="0.05" min="0" max="1" value="0.30" /></div>
+            <div class="form-row"><label>Soft RAM Cap (GB)</label><input id="trRamCap" type="number" step="0.5" min="4" max="24" value="16" /></div>
+            <div class="form-row"><label>RNG Seed</label><input id="trSeed" type="number" value="42" /></div>
+            <div class="form-row" style="justify-content:flex-end;"><label class="check-row"><input id="trNoCaff" type="checkbox" /> Disable caffeinate guard</label></div>
+          </div>
+        </details>
+
+        <details>
+          <summary>Auto-Polish when Training ends</summary>
+          <label class="check-row" style="margin-bottom:8px;"><input id="trAutoPol" type="checkbox" /> Automatically run Stage 2 Polish after clean exit / graceful Stop</label>
+          <div class="form-grid">
+            <div class="form-row"><label>Polish Generations</label><input id="trApGens" type="number" min="0" value="20" /></div>
+            <div class="form-row"><label>Polish Population</label><input id="trApPop" type="number" min="2" value="24" /></div>
+            <div class="form-row"><label>Polish Max Runtime (min)</label><input id="trApMin" type="number" step="0.5" min="0" placeholder="optional" /></div>
+            <div class="form-row"><label>Polish Patience (gens)</label><input id="trApPat" type="number" min="0" placeholder="optional" /></div>
+          </div>
+        </details>
+
+        <div class="btn-row">
+          <button class="btn btn-primary" id="btnTrainStart">Start Training</button>
+          <button class="btn btn-warn" id="btnTrainStop" disabled>Stop (Save Checkpoint)</button>
+          <button class="btn btn-danger" id="btnTrainKill" disabled>Force Kill</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Latest Training Session Metrics</h2>
+        <div class="stats-grid" id="trainStats"></div>
+        <h2>Recent Iterations</h2>
+        <div class="scroll-list" style="max-height:360px;">
+          <table>
+            <thead><tr><th>Iter</th><th>Steps</th><th>FPS</th><th>Best %</th><th>PB</th><th>Arch</th><th>RAM</th></tr></thead>
+            <tbody id="trainIterRows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: POLISH -->
+  <section class="tab-pane" id="tab-polish">
+    <div class="grid-2-wide">
+      <div class="card">
+        <h2>Stage 2 Evolutionary TAS Polisher (1-Frame 60 Hz)</h2>
+        <div class="form-grid">
+          <div class="form-row full">
+            <label>Seed Replay</label>
+            <select id="plSeed"><option value="auto">Auto-Best PB (from runs/index.json)</option></select>
+          </div>
+          <div class="form-row">
+            <label>Max Generations (0 = unlimited)</label>
+            <input id="plGens" type="number" min="0" value="25" />
+          </div>
+          <div class="form-row">
+            <label>Population / Gen</label>
+            <input id="plPop" type="number" min="2" value="24" />
+          </div>
+          <div class="form-row">
+            <label>Max Runtime (minutes)</label>
+            <input id="plMaxMin" type="number" step="0.5" min="0" placeholder="optional" />
+          </div>
+          <div class="form-row">
+            <label>No-Improvement Patience (gens)</label>
+            <input id="plPatience" type="number" min="0" placeholder="e.g. 15" />
+          </div>
+          <div class="form-row">
+            <label>Target Completion Time (sec)</label>
+            <input id="plTargetSec" type="number" step="0.1" min="0" placeholder="optional" />
+          </div>
+          <div class="form-row">
+            <label>Core Preset</label>
+            <select id="plPreset">
+              <option value="max">Max (14 cores)</option>
+              <option value="balanced">Balanced (10 cores)</option>
+              <option value="quiet">Quiet (6 cores)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>Agents / Worker</label>
+            <input id="plApw" type="number" min="1" max="16" value="4" />
+          </div>
+          <div class="form-row">
+            <label>Explicit Cores (blank = preset)</label>
+            <input id="plCores" type="number" min="1" max="15" placeholder="auto" />
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <button class="btn btn-primary" id="btnPolishStart">Start Polishing</button>
+          <button class="btn btn-warn" id="btnPolishStop" disabled>Stop (Keep Saved PBs)</button>
+          <button class="btn btn-danger" id="btnPolishKill" disabled>Force Kill</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Polished Runs</h2>
+        <div class="scroll-list" style="max-height:460px;">
+          <table>
+            <thead><tr><th>Run ID</th><th>Gen</th><th>Progress / Time</th><th>Tags</th><th>Action</th></tr></thead>
+            <tbody id="polishRunRows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: RENDER & VIDEOS -->
+  <section class="tab-pane" id="tab-render">
+    <div class="grid-2-wide">
+      <div class="card">
+        <h2>
+          Render Studio (1080p60 H.264/AAC)
+          <span class="subtabs">
+            <button class="btn active" data-rmode="single">Single</button>
+            <button class="btn" data-rmode="montage">Montage</button>
+            <button class="btn" data-rmode="ghosts">Ghosts</button>
+          </span>
+        </h2>
+
+        <!-- Single Mode -->
+        <div id="rm-single" class="rm-pane">
+          <div class="form-grid">
+            <div class="form-row full"><label>Replay</label><select id="rnSingleRun"></select></div>
+            <div class="form-row"><label>Output Filename (.mp4)</label><input id="rnSingleName" placeholder="auto" /></div>
+            <div class="form-row"><label>Extra End Frames</label><input id="rnSingleExtra" type="number" min="0" value="60" /></div>
+            <div class="form-row"><label>Max Frames (0 = full)</label><input id="rnSingleMax" type="number" min="0" value="0" /></div>
+          </div>
+        </div>
+
+        <!-- Montage Mode -->
+        <div id="rm-montage" class="rm-pane" style="display:none;">
+          <label class="check-row" style="margin-bottom:8px;"><input id="rnMontAuto" type="checkbox" checked /> Auto Progression (chronological PBs &amp; milestones)</label>
+          <div class="pick-list" id="rnMontPick"></div>
+          <div class="form-grid" style="margin-top:8px;">
+            <div class="form-row"><label>Output Filename (.mp4)</label><input id="rnMontName" placeholder="montage.mp4" /></div>
+            <div class="form-row"><label>Max Frames / Clip (0 = full)</label><input id="rnMontMax" type="number" min="0" value="0" /></div>
+          </div>
+        </div>
+
+        <!-- Ghost Swarm Mode -->
+        <div id="rm-ghosts" class="rm-pane" style="display:none;">
+          <div class="form-row" style="margin-bottom:8px;"><label>Lead Replay (Camera + Audio)</label><select id="rnGhostLead"></select></div>
+          <div class="btn-row" style="margin-bottom:6px;">
+            <button class="btn btn-sm" id="btnGhostTop10">Top 10 + Human</button>
+            <button class="btn btn-sm" id="btnGhostPBs">All PBs</button>
+            <button class="btn btn-sm" id="btnGhostClear">Clear</button>
+          </div>
+          <div class="pick-list" id="rnGhostPick"></div>
+          <div class="form-grid" style="margin-top:8px;">
+            <div class="form-row"><label>Output Filename (.mp4)</label><input id="rnGhostName" placeholder="ghost_race.mp4" /></div>
+            <div class="form-row"><label>Max Frames (0 = full)</label><input id="rnGhostMax" type="number" min="0" value="0" /></div>
+          </div>
+        </div>
+
+        <label class="check-row"><input id="rnHud" type="checkbox" checked /> Show AI/TAS HUD Overlay</label>
+        <div class="btn-row">
+          <button class="btn btn-good" id="btnRenderStart">Start 1080p60 Render</button>
+          <button class="btn btn-danger" id="btnRenderKill" disabled>Stop Render</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Video Gallery &amp; Inline Player</h2>
+        <video id="videoPlayer" controls style="width:100%;max-height:280px;background:#000;border-radius:8px;border:1px solid var(--border);display:none;"></video>
+        <div class="video-grid" id="videoGallery"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: SYSTEM & BENCHMARK -->
+  <section class="tab-pane" id="tab-system">
+    <div class="grid-2">
+      <div class="card">
+        <h2>M5 Pro Auto-Benchmark</h2>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="btnBenchRun">Run Benchmark (~5s)</button>
+          <button class="btn" id="btnInspectRun">Inspect Level &amp; Verify ALTTCO/</button>
+          <button class="btn btn-warn" id="btnRecordHuman">Record Human Run (F9 Save)</button>
+        </div>
+        <table>
+          <thead><tr><th>Mode</th><th>Workers</th><th>Agents/W</th><th>Total</th><th>Physics FPS</th><th>Win</th></tr></thead>
+          <tbody id="benchRows"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>Saved Checkpoints</h2>
+        <div class="scroll-list" style="max-height:260px;">
+          <table>
+            <thead><tr><th>File</th><th>Iter</th><th>Steps</th><th>Best %</th><th>Size</th></tr></thead>
+            <tbody id="ckptRows"></tbody>
+          </table>
+        </div>
+        <h2>Recent Jobs</h2>
+        <div class="scroll-list" style="max-height:200px;">
+          <table>
+            <thead><tr><th>Job</th><th>Status</th><th>Elapsed</th><th>Action</th></tr></thead>
+            <tbody id="jobRows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<!-- Collapsible Bottom Live Log Drawer -->
+<div class="log-drawer" id="logDrawer">
+  <div class="log-header" id="logHeader">
+    <strong>Live Logs</strong>
+    <select id="logJobSelect" onclick="event.stopPropagation()" style="padding:2px 6px;font-size:11px;"></select>
+    <span class="pill" id="logStatusPill">idle</span>
+    <span class="spacer"></span>
+    <label class="check-row" onclick="event.stopPropagation()" style="font-size:11px;"><input id="logAutoScroll" type="checkbox" checked /> Auto-scroll</label>
+    <button class="btn btn-sm" id="btnLogClear" onclick="event.stopPropagation()">Clear</button>
+    <span id="logToggleArrow">▲</span>
+  </div>
+  <div class="log-body" id="logBody"></div>
+</div>
+
+<script>
+let levelData = null;
+let allRuns = [];
+let selectedRunId = null;
+let activeJob = null;
+let renderMode = 'single';
+let logJobId = null;
+let logCursor = 0;
+
+function toast(msg, isErr=false) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.borderColor = isErr ? '#fb7185' : '#38bdf8';
+  el.style.display = 'block';
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.style.display = 'none', 3200);
+}
+
+async function api(url, opts={}) {
+  const r = await fetch(url, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
+  return data;
+}
+
+const optNum = id => { const v = document.getElementById(id).value.trim(); return v === '' ? null : Number(v); };
+
+// Tabs
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+    if (btn.dataset.tab === 'render') refreshVideos();
+    if (btn.dataset.tab === 'system') { refreshCheckpoints(); refreshJobs(); }
+  };
+});
+
+// Render mode subtabs
+document.querySelectorAll('[data-rmode]').forEach(btn => {
+  btn.onclick = () => {
+    renderMode = btn.dataset.rmode;
+    document.querySelectorAll('[data-rmode]').forEach(b => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.rm-pane').forEach(p => p.style.display = 'none');
+    document.getElementById('rm-' + renderMode).style.display = 'block';
+  };
+});
+
+// Log drawer
+const logDrawer = document.getElementById('logDrawer');
+document.getElementById('logHeader').onclick = () => {
+  logDrawer.classList.toggle('open');
+  document.getElementById('logToggleArrow').textContent = logDrawer.classList.contains('open') ? '▼' : '▲';
+};
+function openLogFor(id) {
+  logJobId = id;
+  logCursor = 0;
+  document.getElementById('logBody').textContent = '';
+  logDrawer.classList.add('open');
+  document.getElementById('logToggleArrow').textContent = '▼';
+  pollLogs();
+}
+document.getElementById('btnLogClear').onclick = () => { document.getElementById('logBody').textContent = ''; };
+document.getElementById('logJobSelect').onchange = e => openLogFor(e.target.value);
+
+async function pollLogs() {
+  if (!logJobId) return;
+  try {
+    const res = await api(`/api/jobs/${logJobId}/logs?since=${logCursor}`);
+    document.getElementById('logStatusPill').textContent = res.status;
+    if (res.lines.length) {
+      const body = document.getElementById('logBody');
+      body.textContent += res.lines.join('\n') + '\n';
+      logCursor = res.next_index;
+      if (document.getElementById('logAutoScroll').checked) body.scrollTop = body.scrollHeight;
+    }
+  } catch {}
+}
+
+// Presets
+document.querySelectorAll('#presets button').forEach(b => {
+  b.onclick = async () => {
+    await api('/api/preset', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({preset: b.dataset.preset})});
+    toast(`Core preset switched to ${b.dataset.preset.toUpperCase()}`);
+    refreshStatus();
+  };
+});
+
+function updateJobControls() {
+  const running = activeJob && ['starting','running','stopping'].includes(activeJob.status);
+  const pill = document.getElementById('jobPill');
+  if (running) {
+    pill.textContent = `${activeJob.kind.toUpperCase()} • ${activeJob.elapsed_s}s (${activeJob.status})`;
+    pill.className = 'pill ' + (activeJob.status === 'stopping' ? 'stopping' : 'running');
+    document.getElementById('topStopBtn').style.display = 'inline-block';
+    document.getElementById('topKillBtn').style.display = 'inline-block';
+  } else {
+    pill.textContent = 'IDLE';
+    pill.className = 'pill';
+    document.getElementById('topStopBtn').style.display = 'none';
+    document.getElementById('topKillBtn').style.display = 'none';
+  }
+  document.getElementById('btnTrainStart').disabled = !!running;
+  document.getElementById('btnTrainStop').disabled = !(running && activeJob.kind === 'train');
+  document.getElementById('btnTrainKill').disabled = !(running && activeJob.kind === 'train');
+  document.getElementById('btnPolishStart').disabled = !!running;
+  document.getElementById('btnPolishStop').disabled = !(running && activeJob.kind === 'polish');
+  document.getElementById('btnPolishKill').disabled = !(running && activeJob.kind === 'polish');
+  document.getElementById('btnRenderStart').disabled = !!running;
+  document.getElementById('btnRenderKill').disabled = !(running && activeJob.kind === 'render');
+  document.getElementById('btnBenchRun').disabled = !!running;
+  document.getElementById('btnInspectRun').disabled = !!running;
+}
+
+async function stopActive(force=false) {
+  if (!activeJob) return;
+  try {
+    await api(`/api/jobs/${activeJob.job_id}/${force ? 'kill' : 'stop'}`, {method:'POST'});
+    toast(force ? `Force killed ${activeJob.job_id}` : `Graceful stop sent to ${activeJob.job_id}`);
+    refreshTelemetry();
+  } catch (e) { toast(e.message, true); }
+}
+['topStopBtn','btnTrainStop','btnPolishStop'].forEach(id => document.getElementById(id).onclick = () => stopActive(false));
+['topKillBtn','btnTrainKill','btnPolishKill','btnRenderKill'].forEach(id => document.getElementById(id).onclick = () => stopActive(true));
+
+async function refreshTelemetry() {
+  try {
+    const t = await api('/api/telemetry');
+    activeJob = t.active_job;
+    const cpuShow = (activeJob && t.job_cpu_cores > 0.1) ? `${t.job_cpu_cores.toFixed(1)} job / ${t.cpu_count}` : `${t.host_cores_active.toFixed(1)} / ${t.cpu_count}`;
+    document.getElementById('tCpu').textContent = cpuShow;
+    const ramShow = (activeJob && t.job_rss_gb > 0.05) ? `${t.job_rss_gb.toFixed(1)} / ${t.ram_cap_gb} GB` : `${t.ram_used_gb.toFixed(1)} / ${t.ram_total_gb.toFixed(0)} GB`;
+    document.getElementById('tRam').textContent = ramShow;
+    document.getElementById('tFps').textContent = t.latest_fps ? `${Math.round(t.latest_fps).toLocaleString()}` : '—';
+    updateJobControls();
+    if (activeJob && logJobId !== activeJob.job_id && !logDrawer.classList.contains('open')) {
+      logJobId = activeJob.job_id;
+      logCursor = 0;
+    }
+  } catch {}
+}
+
+async function refreshStatus() {
+  const st = await api('/api/status');
+  activeJob = st.active_job;
+  const pbTxt = st.best_completion_frames ? `${(st.best_completion_frames/60).toFixed(2)}s` : '—';
+  document.getElementById('overviewStats').innerHTML = `
+    <div class="stat-box"><div class="v">${st.best_progress_pct}%</div><div class="k">Best Progress</div></div>
+    <div class="stat-box"><div class="v">${pbTxt}</div><div class="k">Fastest PB</div></div>
+    <div class="stat-box"><div class="v">${st.run_count}</div><div class="k">Curated Runs (${st.completion_count} wins)</div></div>
+    <div class="stat-box"><div class="v">${st.config.cores}/${st.cpu_count}</div><div class="k">Preset: ${st.config.preset}</div></div>
+  `;
+  const ro = document.getElementById('roPill');
+  ro.className = 'pill ' + (st.alttco_readonly_ok ? 'good' : 'bad');
+  ro.innerHTML = `ALTTCO/ <strong>${st.alttco_readonly_ok ? `RO OK (${st.alttco_file_count})` : 'MODIFIED!'}</strong>`;
+  document.querySelectorAll('#presets button').forEach(b => b.classList.toggle('active', b.dataset.preset === st.config.preset));
+  if (st.benchmark) {
+    document.getElementById('benchRows').innerHTML = st.benchmark.results.map(r => `
+      <tr>
+        <td>${r.mode}</td><td>${r.workers}</td><td>${r.agents_per_worker}</td>
+        <td>${r.total_agents}</td><td style="color:var(--good)">${r.frames_per_sec.toLocaleString()}</td>
+        <td>${r.mode === st.benchmark.best_mode && r.agents_per_worker === st.benchmark.best_agents_per_worker ? '★' : ''}</td>
+      </tr>`).join('');
+  }
+  updateJobControls();
+}
+
+function drawLineChart(id, pts, series) {
+  const cv = document.getElementById(id);
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if (!pts.length) {
+    ctx.fillStyle = '#8ea0c6'; ctx.font = '12px sans-serif'; ctx.fillText('No training metrics yet.', 14, 28); return;
+  }
+  const pad = 26, w = cv.width - pad*2, h = cv.height - pad*2;
+  ctx.strokeStyle = '#243255'; ctx.strokeRect(pad, pad, w, h);
+  series.forEach((s, si) => {
+    const vals = pts.map(p => Number(p[s.key] ?? 0));
+    const lo = s.min !== undefined ? s.min : Math.min(...vals);
+    const hi = s.max !== undefined ? s.max : Math.max(...vals, lo + 1e-4);
+    ctx.strokeStyle = s.color; ctx.lineWidth = 2; ctx.beginPath();
+    vals.forEach((v, i) => {
+      const x = pad + (vals.length === 1 ? w/2 : i/(vals.length-1)*w);
+      const y = pad + h - ((v - lo)/(hi - lo))*h;
+      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.fillStyle = s.color; ctx.font = '10px sans-serif';
+    ctx.fillText(`${s.label}: ${vals[vals.length-1].toFixed(s.dp ?? 1)}`, pad + 6 + si*135, 16);
+  });
+}
+
+async function refreshCharts() {
+  const data = await api('/api/metrics?limit=300');
+  const pts = data.points || [];
+  drawLineChart('chartProgress', pts, [{key:'best_progress', label:'Best %', color:'#38bdf8', min:0, max:100, dp:1}]);
+  drawLineChart('chartFps', pts, [
+    {key:'fps', label:'FPS', color:'#34d399', min:0, dp:0},
+    {key:'mean_reward', label:'Rew', color:'#fbbf24', dp:3},
+  ]);
+  if (pts.length) {
+    const last = pts[pts.length-1];
+    document.getElementById('trainStats').innerHTML = `
+      <div class="stat-box"><div class="v">${last.iteration}</div><div class="k">Iteration</div></div>
+      <div class="stat-box"><div class="v">${Number(last.global_step||0).toLocaleString()}</div><div class="k">Global Steps</div></div>
+      <div class="stat-box"><div class="v">${last.best_progress}%</div><div class="k">Best Progress</div></div>
+      <div class="stat-box"><div class="v">${last.archive_cells}</div><div class="k">Go-Explore Cells</div></div>
+    `;
+    document.getElementById('trainIterRows').innerHTML = pts.slice(-20).reverse().map(p => `
+      <tr>
+        <td>${p.iteration}</td><td>${Number(p.global_step).toLocaleString()}</td>
+        <td>${Math.round(p.fps).toLocaleString()}</td><td>${p.best_progress}%</td>
+        <td>${p.best_completion_frames ? (p.best_completion_frames/60).toFixed(2)+'s' : '—'}</td>
+        <td>${p.archive_cells}</td><td>${p.rss_gb}G</td>
+      </tr>`).join('');
+  }
+}
+
+function drawLevel(traj, anomalies) {
+  const cv = document.getElementById('mapCanvas');
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if (!levelData) return;
+  const xMin = -320, xMax = 240, yMin = -3020, yMax = 120;
+  const sx = x => 20 + (x - xMin)/(xMax - xMin)*(cv.width - 40);
+  const sy = y => 16 + (y - yMin)/(yMax - yMin)*(cv.height - 32);
+  ctx.fillStyle = '#334155';
+  for (const [cx, cy] of (levelData.terrain_cells || [])) {
+    ctx.fillRect(sx(cx*8), sy(cy*8), Math.max(2, 8*(cv.width-40)/(xMax-xMin)), Math.max(1.5, 8*(cv.height-32)/(yMax-yMin)));
+  }
+  const cols = {water_block:'#38bdf8', fireplace:'#fb923c', freezer_block:'#a5f3fc', cloud_block:'#e2e8f0', spring:'#4ade80'};
+  for (const t of (levelData.special_tiles || [])) {
+    ctx.fillStyle = cols[t.type] || '#fff';
+    ctx.fillRect(sx(t.x)-2, sy(t.y)-1, 4, 2);
+  }
+  ctx.fillStyle = '#facc15'; ctx.beginPath(); ctx.arc(sx(levelData.spawn.x), sy(levelData.spawn.y), 5, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#34d399'; ctx.beginPath(); ctx.arc(sx(levelData.goal.cx), sy(levelData.goal.cy), 6, 0, Math.PI*2); ctx.fill();
+  if (traj && traj.length) {
+    ctx.lineWidth = 2;
+    for (let i = 1; i < traj.length; i++) {
+      ctx.strokeStyle = traj[i][2] ? '#38bdf8' : '#f472b6';
+      ctx.beginPath(); ctx.moveTo(sx(traj[i-1][0]), sy(traj[i-1][1])); ctx.lineTo(sx(traj[i][0]), sy(traj[i][1])); ctx.stroke();
+    }
+  }
+  for (const a of (anomalies || [])) {
+    ctx.fillStyle = '#fb7185'; ctx.beginPath(); ctx.arc(sx(a.x), sy(a.y), 5, 0, Math.PI*2); ctx.fill();
+  }
+}
+
+async function refreshRuns() {
+  const q = encodeURIComponent(document.getElementById('searchQ').value);
+  const tag = encodeURIComponent(document.getElementById('tagFilter').value);
+  const data = await api(`/api/runs?q=${q}&tag=${tag}`);
+  const allData = (q || tag) ? await api('/api/runs') : data;
+  allRuns = allData.runs || [];
+
+  const sel = document.getElementById('tagFilter');
+  const curTag = sel.value;
+  sel.innerHTML = '<option value="">All tags</option>' + (allData.tags||[]).map(t => `<option value="${t}" ${t===curTag?'selected':''}>${t}</option>`).join('');
+
+  const list = document.getElementById('runList');
+  list.innerHTML = data.runs.map(r => {
+    const badges = r.tags.slice(0,4).map(t => `<span class="badge ${t.startsWith('anomaly_')?'anom':(t==='first_completion'||t==='pb_fastest'?'done':(t==='polished'?'pol':''))}">${t}</span>`).join('');
+    const tstr = r.completed ? `${(r.completion_frames/60).toFixed(2)}s (${r.completion_frames}f)` : `${r.max_progress_pct}%`;
+    return `<div class="run-item ${selectedRunId===r.run_id?'sel':''}" data-id="${r.run_id}">
+      <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;">
+        <span>${r.label}</span><span style="color:var(--accent)">${tstr}</span>
+      </div>
+      <div style="margin-top:4px;">${badges}</div>
+    </div>`;
+  }).join('') || '<div style="color:var(--muted);padding:8px;">No curated runs yet. Start Training!</div>';
+  list.querySelectorAll('.run-item').forEach(el => el.onclick = () => selectRun(el.dataset.id));
+
+  // Populate dropdowns & pickers without clobbering active choices
+  const fillSel = (id, prefixOpt) => {
+    const el = document.getElementById(id);
+    const prev = el.value;
+    el.innerHTML = (prefixOpt || '') + allRuns.map(r => {
+      const tstr = r.completed ? `${(r.completion_frames/60).toFixed(2)}s` : `${r.max_progress_pct}%`;
+      return `<option value="${r.run_id}">${r.label} (${tstr}) [${r.run_id}]</option>`;
+    }).join('');
+    if ([...el.options].some(o => o.value === prev)) el.value = prev;
+  };
+  fillSel('plSeed', '<option value="auto">Auto-Best PB (from runs/index.json)</option>');
+  fillSel('rnSingleRun', '');
+  fillSel('rnGhostLead', '');
+
+  const fillPick = (id) => {
+    const el = document.getElementById(id);
+    const prev = new Set([...el.querySelectorAll('input:checked')].map(c => c.value));
+    el.innerHTML = allRuns.map(r => {
+      const tstr = r.completed ? `${(r.completion_frames/60).toFixed(2)}s` : `${r.max_progress_pct}%`;
+      return `<label class="pick-row"><input type="checkbox" value="${r.run_id}" ${prev.has(r.run_id)?'checked':''}/> ${r.label} (${tstr}) <span class="badge">${r.source}</span></label>`;
+    }).join('') || '<div style="color:var(--muted);padding:4px;">No runs available.</div>';
+  };
+  fillPick('rnMontPick');
+  fillPick('rnGhostPick');
+
+  // Polish runs table
+  const pRuns = allRuns.filter(r => r.source === 'polish' || r.tags.includes('polished'));
+  document.getElementById('polishRunRows').innerHTML = pRuns.map(r => {
+    const tstr = r.completed ? `${(r.completion_frames/60).toFixed(2)}s (${r.completion_frames}f)` : `${r.max_progress_pct}%`;
+    return `<tr>
+      <td style="font-size:11px">${r.run_id}</td><td>${r.iteration}</td>
+      <td style="color:var(--good)">${tstr}</td>
+      <td>${r.tags.map(t=>`<span class="badge pol">${t}</span>`).join('')}</td>
+      <td><button class="btn btn-sm" onclick="api('/api/runs/${r.run_id}/watch',{method:'POST'})">Watch</button></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="5" style="color:var(--muted);">No polished runs yet.</td></tr>';
+}
+
+async function selectRun(id) {
+  selectedRunId = id;
+  document.getElementById('btnWatch').disabled = false;
+  document.getElementById('btnSendPolish').disabled = false;
+  document.getElementById('btnSendRender').disabled = false;
+  const d = await api(`/api/runs/${id}`);
+  document.getElementById('mapCaption').textContent = `${d.label} (${d.max_progress_pct}%)`;
+  drawLevel(d.trajectory, d.anomalies);
+  document.getElementById('anomList').innerHTML = (d.anomalies||[]).length
+    ? d.anomalies.map(a => `<div style="padding:5px;border-bottom:1px solid var(--border);"><strong style="color:var(--bad)">${a.tag}</strong> @ f${a.frame} (${a.time_s}s): ${a.detail}</div>`).join('')
+    : '<div style="color:var(--muted);padding:6px;">No anomalies flagged.</div>';
+  refreshRuns();
+}
+
+document.getElementById('searchQ').oninput = refreshRuns;
+document.getElementById('tagFilter').onchange = refreshRuns;
+document.getElementById('btnWatch').onclick = () => selectedRunId && api(`/api/runs/${selectedRunId}/watch`, {method:'POST'}).then(()=>toast('Launched Godot viewer'));
+document.getElementById('btnSendPolish').onclick = () => {
+  if (!selectedRunId) return;
+  document.getElementById('plSeed').value = selectedRunId;
+  document.querySelector('[data-tab="polish"]').click();
+};
+document.getElementById('btnSendRender').onclick = () => {
+  if (!selectedRunId) return;
+  document.getElementById('rnSingleRun').value = selectedRunId;
+  document.querySelector('[data-tab="render"]').click();
+  document.querySelector('[data-rmode="single"]').click();
+};
+
+// Train start
+document.getElementById('btnTrainStart').onclick = async () => {
+  try {
+    const payload = {
+      preset: document.getElementById('trPreset').value,
+      cores: optNum('trCores'),
+      agents_per_worker: optNum('trApw'),
+      device: document.getElementById('trDevice').value,
+      resume: document.getElementById('trResume').value || null,
+      max_runtime_min: optNum('trMaxMin'),
+      max_iterations: optNum('trMaxIters'),
+      total_steps: optNum('trMaxSteps'),
+      target_pb_seconds: optNum('trTargetSec'),
+      patience_iters: optNum('trPatience'),
+      stop_on_first_completion: document.getElementById('trFirstComp').checked,
+      rollout_len: Number(document.getElementById('trRollout').value || 64),
+      episode_max_frames: Number(document.getElementById('trEpFrames').value || 1800),
+      action_repeat: Number(document.getElementById('trActRep').value || 2),
+      frontier_prob: Number(document.getElementById('trFrontier').value || 0.3),
+      max_ram_gb: Number(document.getElementById('trRamCap').value || 16),
+      seed: Number(document.getElementById('trSeed').value || 42),
+      no_caffeinate: document.getElementById('trNoCaff').checked,
+      auto_polish: {
+        enabled: document.getElementById('trAutoPol').checked,
+        generations: Number(document.getElementById('trApGens').value || 20),
+        population: Number(document.getElementById('trApPop').value || 24),
+        max_runtime_min: optNum('trApMin'),
+        patience_gens: optNum('trApPat'),
+      }
+    };
+    const job = await api('/api/train/start', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+    toast(`Training started (${job.job_id})`);
+    openLogFor(job.job_id);
+    refreshTelemetry(); refreshJobs();
+  } catch (e) { toast(e.message, true); }
+};
+
+// Polish start
+document.getElementById('btnPolishStart').onclick = async () => {
+  try {
+    const payload = {
+      seed_run_id: document.getElementById('plSeed').value,
+      generations: Number(document.getElementById('plGens').value || 0),
+      population: Number(document.getElementById('plPop').value || 24),
+      max_runtime_min: optNum('plMaxMin'),
+      patience_gens: optNum('plPatience'),
+      target_seconds: optNum('plTargetSec'),
+      preset: document.getElementById('plPreset').value,
+      cores: optNum('plCores'),
+      agents_per_worker: Number(document.getElementById('plApw').value || 4),
+    };
+    const job = await api('/api/polish/start', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+    toast(`Polishing started (${job.job_id})`);
+    openLogFor(job.job_id);
+    refreshTelemetry(); refreshJobs();
+  } catch (e) { toast(e.message, true); }
+};
+
+// Ghost quick presets
+document.getElementById('btnGhostTop10').onclick = () => {
+  const picks = new Set(allRuns.slice(0, 10).map(r => r.run_id));
+  allRuns.filter(r => r.source === 'human').forEach(r => picks.add(r.run_id));
+  document.querySelectorAll('#rnGhostPick input').forEach(c => c.checked = picks.has(c.value));
+};
+document.getElementById('btnGhostPBs').onclick = () => {
+  const pbSet = new Set(allRuns.filter(r => r.tags.some(t => ['pb_progress','pb_fastest','first_completion','polished'].includes(t))).map(r => r.run_id));
+  document.querySelectorAll('#rnGhostPick input').forEach(c => c.checked = pbSet.has(c.value));
+};
+document.getElementById('btnGhostClear').onclick = () => {
+  document.querySelectorAll('#rnGhostPick input').forEach(c => c.checked = false);
+};
+
+// Render start
+document.getElementById('btnRenderStart').onclick = async () => {
+  try {
+    const hud = document.getElementById('rnHud').checked;
+    let job;
+    if (renderMode === 'single') {
+      job = await api('/api/render/single', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
+        run_id: document.getElementById('rnSingleRun').value,
+        output_name: document.getElementById('rnSingleName').value.trim() || null,
+        hud,
+        extra_frames: Number(document.getElementById('rnSingleExtra').value || 60),
+        max_frames: Number(document.getElementById('rnSingleMax').value || 0),
+      })});
+    } else if (renderMode === 'montage') {
+      const ids = [...document.querySelectorAll('#rnMontPick input:checked')].map(c => c.value);
+      job = await api('/api/render/montage', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
+        auto_progression: document.getElementById('rnMontAuto').checked,
+        run_ids: ids,
+        output_name: document.getElementById('rnMontName').value.trim() || null,
+        hud,
+        max_frames_per_clip: Number(document.getElementById('rnMontMax').value || 0),
+      })});
+    } else {
+      const gids = [...document.querySelectorAll('#rnGhostPick input:checked')].map(c => c.value);
+      job = await api('/api/render/ghosts', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
+        lead_run_id: document.getElementById('rnGhostLead').value,
+        ghost_run_ids: gids,
+        output_name: document.getElementById('rnGhostName').value.trim() || null,
+        hud,
+        max_frames: Number(document.getElementById('rnGhostMax').value || 0),
+      })});
+    }
+    toast(`Render started (${job.job_id})`);
+    openLogFor(job.job_id);
+    refreshTelemetry(); refreshJobs();
+  } catch (e) { toast(e.message, true); }
+};
+
+// System actions
+document.getElementById('btnBenchRun').onclick = async () => {
+  try {
+    const job = await api('/api/benchmark/start', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({})});
+    toast(`Benchmark started (${job.job_id})`); openLogFor(job.job_id); refreshJobs();
+  } catch (e) { toast(e.message, true); }
+};
+document.getElementById('btnInspectRun').onclick = async () => {
+  try {
+    const job = await api('/api/inspect/run', {method:'POST'});
+    toast(`Inspect started (${job.job_id})`); openLogFor(job.job_id); refreshJobs();
+  } catch (e) { toast(e.message, true); }
+};
+document.getElementById('btnRecordHuman').onclick = async () => {
+  try {
+    const job = await api('/api/record-human/start', {method:'POST'});
+    toast(`Human recorder launched (press F9 to save & auto-index)`); openLogFor(job.job_id); refreshJobs();
+  } catch (e) { toast(e.message, true); }
+};
+
+async function refreshCheckpoints() {
+  const data = await api('/api/checkpoints');
+  const ckpts = data.checkpoints || [];
+  const sel = document.getElementById('trResume');
+  const prev = sel.value;
+  sel.innerHTML = '<option value="">Fresh start (from scratch)</option>' +
+    ckpts.map(c => `<option value="${c.name}">${c.name} — it ${c.iteration ?? '?'} / ${Number(c.global_step||0).toLocaleString()} steps (${c.best_progress ?? 0}%)</option>`).join('');
+  if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+  document.getElementById('ckptRows').innerHTML = ckpts.map(c => `
+    <tr><td>${c.name}</td><td>${c.iteration ?? '—'}</td><td>${Number(c.global_step||0).toLocaleString()}</td><td>${c.best_progress ?? 0}%</td><td>${c.size_mb} MB</td></tr>
+  `).join('') || '<tr><td colspan="5" style="color:var(--muted);">No checkpoints yet.</td></tr>';
+}
+
+async function refreshVideos() {
+  const data = await api('/api/videos');
+  const vids = data.videos || [];
+  document.getElementById('videoGallery').innerHTML = vids.map(v => `
+    <div class="video-card">
+      <strong style="font-size:12px;word-break:break-all;">${v.name}</strong>
+      <div>
+        <span class="badge">${v.width}×${v.height}</span>
+        <span class="badge">${v.r_frame_rate} fps</span>
+        <span class="badge ${v.has_audio?'done':'anom'}">${v.has_audio ? v.audio_codec : 'no audio'}</span>
+        <span class="badge">${v.duration_s}s</span>
+        <span class="badge">${v.size_mb} MB</span>
+      </div>
+      <div class="btn-row">
+        <button class="btn btn-primary btn-sm" onclick="playVideo('${v.url}')">Play</button>
+        <a class="btn btn-sm" href="${v.url}" download="${v.name}" style="text-decoration:none;">Download</a>
+        <button class="btn btn-danger btn-sm" onclick="delVideo('${v.name}')">Delete</button>
+      </div>
+    </div>
+  `).join('') || '<div style="color:var(--muted);">No rendered MP4 videos yet.</div>';
+}
+function playVideo(url) {
+  const p = document.getElementById('videoPlayer');
+  p.src = url; p.style.display = 'block'; p.play().catch(()=>{});
+}
+async function delVideo(name) {
+  if (!confirm(`Delete ${name}?`)) return;
+  await api(`/api/videos/${name}`, {method:'DELETE'});
+  toast(`Deleted ${name}`);
+  refreshVideos();
+}
+
+async function refreshJobs() {
+  const data = await api('/api/jobs');
+  const jobs = data.jobs || [];
+  const sel = document.getElementById('logJobSelect');
+  sel.innerHTML = jobs.map(j => `<option value="${j.job_id}" ${j.job_id===logJobId?'selected':''}>${j.job_id} (${j.status})</option>`).join('');
+  if (!logJobId && jobs.length) logJobId = jobs[0].job_id;
+  document.getElementById('jobRows').innerHTML = jobs.slice(0, 15).map(j => `
+    <tr>
+      <td><strong>${j.label}</strong><div style="font-size:10px;color:var(--muted)">${j.job_id}</div></td>
+      <td><span class="badge ${j.status==='done'?'done':(j.status==='error'||j.status==='killed'?'anom':'')}">${j.status}</span></td>
+      <td>${j.elapsed_s}s</td>
+      <td><button class="btn btn-sm" onclick="openLogFor('${j.job_id}')">Logs</button></td>
+    </tr>
+  `).join('') || '<tr><td colspan="4" style="color:var(--muted);">No jobs launched yet.</td></tr>';
+}
+
+// Initial bootstrap & fast polling
+(async () => {
+  levelData = await api('/api/level');
+  drawLevel([], []);
+  await Promise.all([refreshStatus(), refreshTelemetry(), refreshCharts(), refreshRuns(), refreshCheckpoints(), refreshVideos(), refreshJobs()]);
+  setInterval(() => { refreshTelemetry(); pollLogs(); }, 1000);
+  setInterval(() => { refreshStatus(); refreshCharts(); refreshRuns(); refreshJobs(); }, 3000);
+})();
+</script>
+</body>
+</html>

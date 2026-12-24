@@ -1,22 +1,23 @@
-"""Lightweight local FastAPI Web Dashboard for ALTTCO TAS (http://localhost:8000)."""
+"""ALTTCO TAS Control Center Backend (FastAPI + managed subprocess JobManager)."""
 
 from __future__ import annotations
 
 import json
-import threading
 import time
-import uuid
 from pathlib import Path
 from typing import Any
 
+import torch
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel, Field
 
 from .config import (
     BENCHMARK_PATH,
+    CHECKPOINTS_DIR,
     CPU_COUNT,
     DASHBOARD_CONFIG_PATH,
+    DEFAULT_MAX_RAM_GB,
     DEFAULT_PRESET,
     LEVEL_INFO_PATH,
     METRICS_PATH,
@@ -26,14 +27,17 @@ from .config import (
     RUNS_INDEX_PATH,
     WORK_DIR,
 )
+from .job_manager import job_manager
 from .level_inspector import inspect_and_save
 from .replay import filter_index_runs, load_index, load_replay
-from .renderer import render_single, watch_replay
+from .renderer import probe_video, watch_replay
+from .sync import verify_alttco_untouched
 
-app = FastAPI(title="ALTTCO TAS Dashboard", version="0.1.0")
+app = FastAPI(title="ALTTCO TAS Control Center", version="2.0.0")
 
-_jobs: dict[str, dict[str, Any]] = {}
-_jobs_lock = threading.Lock()
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+_ckpt_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_video_probe_cache: dict[str, tuple[float, int, dict[str, Any]]] = {}
 
 
 class PresetRequest(BaseModel):
@@ -41,7 +45,83 @@ class PresetRequest(BaseModel):
     cores: int | None = None
 
 
-class RenderRequest(BaseModel):
+class AutoPolishConfig(BaseModel):
+    enabled: bool = False
+    generations: int = 20
+    population: int = 24
+    max_runtime_min: float | None = None
+    patience_gens: int | None = None
+    preset: str | None = None
+
+
+class TrainStartRequest(BaseModel):
+    preset: str = DEFAULT_PRESET
+    cores: int | None = None
+    agents_per_worker: int | None = None
+    device: str = "auto"
+    resume: str | None = None  # None | "latest" | filename in checkpoints/
+    # Multi-condition "first-hit wins" stop rules
+    total_steps: int | None = None  # None or 0 = unlimited
+    max_iterations: int | None = None
+    max_runtime_min: float | None = None
+    stop_on_first_completion: bool = False
+    target_pb_seconds: float | None = None
+    patience_iters: int | None = None
+    # Advanced hyperparameters
+    rollout_len: int = 64
+    episode_max_frames: int = 1800
+    action_repeat: int = 2
+    frontier_prob: float = 0.30
+    max_ram_gb: float = DEFAULT_MAX_RAM_GB
+    no_caffeinate: bool = False
+    seed: int = 42
+    auto_polish: AutoPolishConfig | None = None
+
+
+class PolishStartRequest(BaseModel):
+    seed_run_id: str | None = None  # None or "auto" -> best PB
+    generations: int = 20  # 0 = unlimited
+    max_runtime_min: float | None = None
+    patience_gens: int | None = None
+    target_seconds: float | None = None
+    population: int = 24
+    preset: str = DEFAULT_PRESET
+    cores: int | None = None
+    agents_per_worker: int = 4
+    seed: int = 123
+
+
+class BenchmarkStartRequest(BaseModel):
+    preset: str = "balanced"
+    cores: int | None = None
+    workers: int | None = None
+
+
+class RenderSingleRequest(BaseModel):
+    run_id: str
+    output_name: str | None = None
+    hud: bool = True
+    extra_frames: int = 60
+    max_frames: int = 0
+
+
+class RenderLegacyRequest(BaseModel):
+    hud: bool = True
+    max_frames: int = 0
+
+
+class RenderMontageRequest(BaseModel):
+    run_ids: list[str] = Field(default_factory=list)
+    auto_progression: bool = False
+    output_name: str | None = None
+    hud: bool = True
+    max_frames_per_clip: int = 0
+
+
+class RenderGhostsRequest(BaseModel):
+    lead_run_id: str
+    ghost_run_ids: list[str] = Field(default_factory=list)
+    output_name: str | None = None
     hud: bool = True
     max_frames: int = 0
 
@@ -60,20 +140,57 @@ def _save_dash_cfg(cfg: dict[str, Any]) -> None:
     DASHBOARD_CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
 
+def _resolve_run_file(run_id: str) -> tuple[dict[str, Any], Path]:
+    idx = load_index(RUNS_INDEX_PATH)
+    match = next((r for r in idx.get("runs", []) if r.get("run_id") == run_id), None)
+    if match is None:
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+    rpath = RUNS_DIR / Path(match["file"]).name
+    if not rpath.exists():
+        raise HTTPException(status_code=404, detail=f"Replay file missing: {rpath.name}")
+    return match, rpath
+
+
+def _safe_mp4_name(raw_name: str | None, fallback: str) -> str:
+    base = (raw_name or fallback).strip()
+    base = Path(base).name  # strip any directory traversal
+    if not base:
+        base = fallback
+    if not base.lower().endswith(".mp4"):
+        base += ".mp4"
+    return "".join(ch for ch in base if ch.isalnum() or ch in ("-", "_", ".")) or (fallback + ".mp4")
+
+
+def _start_or_409(**kwargs: Any) -> dict[str, Any]:
+    try:
+        return job_manager.start_job(**kwargs)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @app.get("/api/health")
 def api_health() -> dict[str, Any]:
-    return {"status": "ok", "service": "alttco-tas", "time": time.time()}
+    return {"status": "ok", "service": "alttco-tas", "version": "2.0.0", "time": time.time()}
+
+
+@app.get("/api/telemetry")
+def api_telemetry() -> dict[str, Any]:
+    return job_manager.get_telemetry()
 
 
 @app.get("/api/status")
 def api_status() -> dict[str, Any]:
     cfg = _load_dash_cfg()
-    bench = json.loads(BENCHMARK_PATH.read_text()) if BENCHMARK_PATH.exists() else None
+    bench = json.loads(BENCHMARK_PATH.read_text(encoding="utf-8")) if BENCHMARK_PATH.exists() else None
     idx = load_index(RUNS_INDEX_PATH)
     runs = idx.get("runs", [])
     comps = [r for r in runs if r.get("completed")]
     best_prog = max((float(r.get("max_progress_pct", 0.0)) for r in runs), default=0.0)
-    best_frames = min((int(r["completion_frames"]) for r in comps if r.get("completion_frames") is not None), default=None)
+    best_frames = min(
+        (int(r["completion_frames"]) for r in comps if r.get("completion_frames") is not None),
+        default=None,
+    )
+    ok_ro, diff_ro = verify_alttco_untouched()
     return {
         "cpu_count": CPU_COUNT,
         "presets": PRESETS,
@@ -83,6 +200,9 @@ def api_status() -> dict[str, Any]:
         "completion_count": len(comps),
         "best_progress_pct": round(best_prog, 2),
         "best_completion_frames": best_frames,
+        "alttco_readonly_ok": ok_ro,
+        "alttco_file_count": diff_ro.get("file_count", 0),
+        "active_job": job_manager.get_active_job(),
     }
 
 
@@ -139,13 +259,7 @@ def api_runs(
 
 @app.get("/api/runs/{run_id}")
 def api_run_detail(run_id: str) -> dict[str, Any]:
-    idx = load_index(RUNS_INDEX_PATH)
-    match = next((r for r in idx.get("runs", []) if r.get("run_id") == run_id), None)
-    if match is None:
-        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
-    rpath = RUNS_DIR / Path(match["file"]).name
-    if not rpath.exists():
-        raise HTTPException(status_code=404, detail=f"Replay file missing: {rpath.name}")
+    match, rpath = _resolve_run_file(run_id)
     full = load_replay(rpath)
     return {
         "index_entry": match,
@@ -168,295 +282,344 @@ def api_run_detail(run_id: str) -> dict[str, Any]:
 
 @app.post("/api/runs/{run_id}/watch")
 def api_watch_run(run_id: str) -> dict[str, Any]:
-    idx = load_index(RUNS_INDEX_PATH)
-    match = next((r for r in idx.get("runs", []) if r.get("run_id") == run_id), None)
-    if match is None:
-        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
-    rpath = RUNS_DIR / Path(match["file"]).name
+    _, rpath = _resolve_run_file(run_id)
     proc = watch_replay(rpath, hud=True)
     return {"started": True, "pid": proc.pid, "run_id": run_id}
 
 
 @app.post("/api/runs/{run_id}/render")
-def api_render_run(run_id: str, req: RenderRequest | None = None) -> dict[str, Any]:
-    idx = load_index(RUNS_INDEX_PATH)
-    match = next((r for r in idx.get("runs", []) if r.get("run_id") == run_id), None)
-    if match is None:
-        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
-    rpath = RUNS_DIR / Path(match["file"]).name
-    body = req or RenderRequest()
-    job_id = str(uuid.uuid4())[:8]
-    out_mp4 = RENDERS_DIR / f"{run_id}.mp4"
-    job = {
-        "job_id": job_id,
-        "run_id": run_id,
-        "output": str(out_mp4),
-        "status": "running",
-        "created_at": time.time(),
-        "result": None,
-        "error": None,
-    }
-    with _jobs_lock:
-        _jobs[job_id] = job
+def api_render_run_legacy(run_id: str, req: RenderLegacyRequest | None = None) -> dict[str, Any]:
+    body = req or RenderLegacyRequest()
+    return api_render_single(
+        RenderSingleRequest(run_id=run_id, hud=body.hud, max_frames=body.max_frames)
+    )
 
-    def _worker() -> None:
-        try:
-            res = render_single(rpath, out_mp4, hud=body.hud, max_frames=body.max_frames)
-            with _jobs_lock:
-                _jobs[job_id]["status"] = "done"
-                _jobs[job_id]["result"] = res
-        except Exception as exc:
-            with _jobs_lock:
-                _jobs[job_id]["status"] = "error"
-                _jobs[job_id]["error"] = str(exc)
 
-    threading.Thread(target=_worker, daemon=True).start()
-    return job
+# ---------------------------------------------------------------------------
+# Managed Compute & Studio Job Endpoints
+# ---------------------------------------------------------------------------
+
+@app.post("/api/train/start")
+def api_train_start(req: TrainStartRequest) -> dict[str, Any]:
+    args = ["train", "--preset", req.preset, "--device", req.device]
+    if req.cores is not None:
+        args.extend(["--cores", str(int(req.cores))])
+    if req.agents_per_worker is not None:
+        args.extend(["--agents-per-worker", str(int(req.agents_per_worker))])
+
+    if req.total_steps is not None and req.total_steps > 0:
+        args.extend(["--total-steps", str(int(req.total_steps))])
+    else:
+        args.append("--until-stopped")
+    if req.max_iterations is not None and req.max_iterations > 0:
+        args.extend(["--max-iterations", str(int(req.max_iterations))])
+    if req.max_runtime_min is not None and req.max_runtime_min > 0:
+        args.extend(["--max-runtime-min", str(float(req.max_runtime_min))])
+    if req.stop_on_first_completion:
+        args.append("--stop-on-first-completion")
+    if req.target_pb_seconds is not None and req.target_pb_seconds > 0:
+        args.extend(["--target-pb-seconds", str(float(req.target_pb_seconds))])
+    if req.patience_iters is not None and req.patience_iters > 0:
+        args.extend(["--patience-iters", str(int(req.patience_iters))])
+
+    args.extend(
+        [
+            "--rollout-len", str(int(req.rollout_len)),
+            "--episode-max-frames", str(int(req.episode_max_frames)),
+            "--action-repeat", str(int(req.action_repeat)),
+            "--frontier-prob", str(float(req.frontier_prob)),
+            "--max-ram-gb", str(float(req.max_ram_gb)),
+            "--seed", str(int(req.seed)),
+        ]
+    )
+    if req.no_caffeinate:
+        args.append("--no-caffeinate")
+    if req.resume:
+        if req.resume == "latest":
+            args.extend(["--resume", "latest"])
+        else:
+            ckpt_file = CHECKPOINTS_DIR / Path(req.resume).name
+            if not ckpt_file.exists():
+                raise HTTPException(status_code=404, detail=f"Checkpoint not found: {ckpt_file.name}")
+            args.extend(["--resume", str(ckpt_file)])
+
+    ap_cfg = None
+    if req.auto_polish and req.auto_polish.enabled:
+        ap_cfg = {
+            "generations": req.auto_polish.generations,
+            "population": req.auto_polish.population,
+            "max_runtime_min": req.auto_polish.max_runtime_min,
+            "patience_gens": req.auto_polish.patience_gens,
+            "preset": req.auto_polish.preset or req.preset,
+        }
+
+    label = f"Train ({req.preset}{f', {req.cores}c' if req.cores else ''}{', resume' if req.resume else ''})"
+    return _start_or_409(kind="train", cli_args=args, label=label, config=req.model_dump(), auto_polish=ap_cfg)
+
+
+@app.post("/api/polish/start")
+def api_polish_start(req: PolishStartRequest) -> dict[str, Any]:
+    args = [
+        "polish",
+        "--generations", str(max(0, int(req.generations))),
+        "--population", str(max(2, int(req.population))),
+        "--preset", req.preset,
+        "--agents-per-worker", str(max(1, int(req.agents_per_worker))),
+        "--seed", str(int(req.seed)),
+    ]
+    if req.cores is not None:
+        args.extend(["--cores", str(int(req.cores))])
+    if req.max_runtime_min is not None and req.max_runtime_min > 0:
+        args.extend(["--max-runtime-min", str(float(req.max_runtime_min))])
+    if req.patience_gens is not None and req.patience_gens > 0:
+        args.extend(["--patience-gens", str(int(req.patience_gens))])
+    if req.target_seconds is not None and req.target_seconds > 0:
+        args.extend(["--target-seconds", str(float(req.target_seconds))])
+
+    seed_label = "auto"
+    if req.seed_run_id and req.seed_run_id != "auto":
+        _, rpath = _resolve_run_file(req.seed_run_id)
+        args.extend(["--replay", str(rpath)])
+        seed_label = req.seed_run_id
+
+    return _start_or_409(
+        kind="polish",
+        cli_args=args,
+        label=f"Polish ({seed_label})",
+        config=req.model_dump(),
+    )
+
+
+@app.post("/api/benchmark/start")
+def api_benchmark_start(req: BenchmarkStartRequest | None = None) -> dict[str, Any]:
+    body = req or BenchmarkStartRequest()
+    args = ["benchmark", "--preset", body.preset]
+    if body.cores is not None:
+        args.extend(["--cores", str(int(body.cores))])
+    if body.workers is not None:
+        args.extend(["--workers", str(int(body.workers))])
+    return _start_or_409(kind="benchmark", cli_args=args, label="M5 Pro Benchmark", config=body.model_dump())
+
+
+@app.post("/api/inspect/run")
+def api_inspect_run() -> dict[str, Any]:
+    return _start_or_409(kind="inspect", cli_args=["inspect"], label="Inspect Level & Verify Read-Only")
+
+
+@app.post("/api/record-human/start")
+def api_record_human_start() -> dict[str, Any]:
+    # Interactive window; does not hold the compute lock
+    return job_manager.start_job(
+        kind="record_human",
+        cli_args=["record-human"],
+        label="Record Human Run (F9 to Save)",
+        enforce_lock=False,
+    )
+
+
+@app.post("/api/render/single")
+def api_render_single(req: RenderSingleRequest) -> dict[str, Any]:
+    _, rpath = _resolve_run_file(req.run_id)
+    out_name = _safe_mp4_name(req.output_name, req.run_id)
+    out_path = RENDERS_DIR / out_name
+    args = [
+        "render", "single", str(rpath),
+        "-o", str(out_path),
+        "--hud" if req.hud else "--no-hud",
+        "--extra-frames", str(max(0, int(req.extra_frames))),
+    ]
+    if req.max_frames > 0:
+        args.extend(["--max-frames", str(int(req.max_frames))])
+    return _start_or_409(
+        kind="render",
+        cli_args=args,
+        label=f"Render Single: {req.run_id}",
+        config={**req.model_dump(), "output": out_name},
+    )
+
+
+@app.post("/api/render/montage")
+def api_render_montage(req: RenderMontageRequest) -> dict[str, Any]:
+    out_name = _safe_mp4_name(req.output_name, f"montage_{int(time.time())}")
+    out_path = RENDERS_DIR / out_name
+    args = ["render", "montage"]
+    if req.auto_progression or not req.run_ids:
+        args.append("--auto-progression")
+    else:
+        for rid in req.run_ids:
+            _, rpath = _resolve_run_file(rid)
+            args.append(str(rpath))
+    args.extend(["-o", str(out_path), "--hud" if req.hud else "--no-hud"])
+    if req.max_frames_per_clip > 0:
+        args.extend(["--max-frames-per-clip", str(int(req.max_frames_per_clip))])
+    return _start_or_409(
+        kind="render",
+        cli_args=args,
+        label=f"Render Montage: {out_name}",
+        config={**req.model_dump(), "output": out_name},
+    )
+
+
+@app.post("/api/render/ghosts")
+def api_render_ghosts(req: RenderGhostsRequest) -> dict[str, Any]:
+    _, lead_path = _resolve_run_file(req.lead_run_id)
+    ghost_paths: list[str] = []
+    for gid in req.ghost_run_ids[:50]:
+        _, gpath = _resolve_run_file(gid)
+        ghost_paths.append(str(gpath))
+    if not ghost_paths:
+        # Default to up to 10 best runs
+        idx = load_index(RUNS_INDEX_PATH)
+        for r in filter_index_runs(idx)[:10]:
+            p = RUNS_DIR / Path(r["file"]).name
+            if p.exists():
+                ghost_paths.append(str(p))
+    out_name = _safe_mp4_name(req.output_name, f"ghosts_{int(time.time())}")
+    out_path = RENDERS_DIR / out_name
+    args = [
+        "render", "ghosts", str(lead_path), *ghost_paths,
+        "-o", str(out_path),
+        "--hud" if req.hud else "--no-hud",
+    ]
+    if req.max_frames > 0:
+        args.extend(["--max-frames", str(int(req.max_frames))])
+    return _start_or_409(
+        kind="render",
+        cli_args=args,
+        label=f"Render Ghosts ({len(ghost_paths)}): {out_name}",
+        config={**req.model_dump(), "output": out_name},
+    )
 
 
 @app.get("/api/jobs")
 def api_jobs() -> dict[str, Any]:
-    with _jobs_lock:
-        return {"jobs": sorted(_jobs.values(), key=lambda j: -j["created_at"])}
+    return {"jobs": job_manager.list_jobs(), "active_job": job_manager.get_active_job()}
 
 
-DASHBOARD_HTML = """<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ALTTCO TAS Dashboard</title>
-<style>
-  :root {
-    --bg: #0b1020; --panel: #131b31; --border: #27345a; --text: #e6eefc;
-    --muted: #8ea0c6; --accent: #38bdf8; --good: #34d399; --warn: #fbbf24; --bad: #fb7185;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
-  header { display: flex; justify-content: space-between; align-items: center; padding: 14px 20px; border-bottom: 1px solid var(--border); background: #0f1629; }
-  header h1 { margin: 0; font-size: 18px; letter-spacing: 0.5px; }
-  .preset-bar button { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; margin-left: 6px; cursor: pointer; }
-  .preset-bar button.active { background: var(--accent); color: #051120; border-color: var(--accent); font-weight: 600; }
-  main { display: grid; grid-template-columns: 340px 1fr 380px; gap: 14px; padding: 14px; height: calc(100vh - 58px); }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; overflow: hidden; display: flex; flex-direction: column; }
-  .card h2 { margin: 0 0 10px 0; font-size: 13px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); }
-  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
-  .stat { background: #0d1426; border: 1px solid var(--border); border-radius: 8px; padding: 8px; }
-  .stat .v { font-size: 18px; font-weight: 700; color: var(--accent); }
-  .stat .k { font-size: 11px; color: var(--muted); }
-  .filters { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
-  input, select { background: #0d1426; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 12px; }
-  .run-list { overflow-y: auto; flex: 1; }
-  .run-item { border: 1px solid var(--border); border-radius: 8px; padding: 8px; margin-bottom: 6px; cursor: pointer; background: #0f172b; }
-  .run-item:hover, .run-item.sel { border-color: var(--accent); background: #142240; }
-  .badge { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10px; margin-right: 4px; background: #1f2d52; color: var(--muted); }
-  .badge.done { background: rgba(52,211,153,0.18); color: var(--good); }
-  .badge.anom { background: rgba(251,113,133,0.2); color: var(--bad); }
-  canvas { width: 100%; background: #080d1a; border: 1px solid var(--border); border-radius: 8px; }
-  .actions { display: flex; gap: 8px; margin: 10px 0; }
-  .btn { flex: 1; padding: 8px; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; }
-  .btn-watch { background: var(--accent); color: #04101f; }
-  .btn-render { background: var(--good); color: #041f14; }
-  .anoms { overflow-y: auto; flex: 1; font-size: 12px; }
-  .anom-row { padding: 6px; border-bottom: 1px solid var(--border); }
-</style>
-</head>
-<body>
-<header>
-  <h1>ALTTCO TAS — ML Speedrunner &amp; Glitch Hunter</h1>
-  <div class="preset-bar" id="presets">
-    <span style="font-size:12px;color:var(--muted);margin-right:6px;">Core Preset:</span>
-    <button data-preset="max">Max (14)</button>
-    <button data-preset="balanced">Balanced (10)</button>
-    <button data-preset="quiet">Quiet (6)</button>
-  </div>
-</header>
-<main>
-  <section class="card">
-    <h2>Live Metrics &amp; Status</h2>
-    <div class="stats" id="stats"></div>
-    <h2>Progress &amp; Reward Curve</h2>
-    <canvas id="chartCanvas" width="310" height="220"></canvas>
-    <div style="font-size:11px;color:var(--muted);margin-top:8px;" id="benchInfo"></div>
-  </section>
+@app.get("/api/jobs/{job_id}/logs")
+def api_job_logs(job_id: str, since: int = Query(0, ge=0)) -> dict[str, Any]:
+    res = job_manager.get_logs(job_id, since=since)
+    if res is None:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+    return res
 
-  <section class="card">
-    <h2>Level Map &amp; Trajectory Overlay</h2>
-    <canvas id="mapCanvas" width="560" height="620" style="flex:1;min-height:360px;"></canvas>
-  </section>
 
-  <section class="card">
-    <h2>Curated Runs Browser</h2>
-    <div class="filters">
-      <input id="searchQ" placeholder="Search run / tag..." style="flex:1;" />
-      <select id="tagFilter"><option value="">All tags</option></select>
-    </div>
-    <div class="run-list" id="runList"></div>
-    <div class="actions">
-      <button class="btn btn-watch" id="btnWatch" disabled>Watch in Godot</button>
-      <button class="btn btn-render" id="btnRender" disabled>Render 1080p60</button>
-    </div>
-    <h2>Selected Run Anomalies</h2>
-    <div class="anoms" id="anomList"></div>
-  </section>
-</main>
-<script>
-let levelData = null;
-let selectedRun = null;
+@app.post("/api/jobs/{job_id}/stop")
+def api_job_stop(job_id: str) -> dict[str, Any]:
+    try:
+        return job_manager.stop_job(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-async function fetchJSON(url, opts) {
-  const r = await fetch(url, opts);
-  return await r.json();
-}
 
-async function refreshStatus() {
-  const st = await fetchJSON('/api/status');
-  document.getElementById('stats').innerHTML = `
-    <div class="stat"><div class="v">${st.best_progress_pct}%</div><div class="k">Best Progress</div></div>
-    <div class="stat"><div class="v">${st.best_completion_frames ? (st.best_completion_frames/60).toFixed(2)+'s' : '—'}</div><div class="k">Fastest PB</div></div>
-    <div class="stat"><div class="v">${st.run_count}</div><div class="k">Curated Runs</div></div>
-    <div class="stat"><div class="v">${st.config.cores}/${st.cpu_count}</div><div class="k">Active Cores (${st.config.preset})</div></div>
-  `;
-  document.querySelectorAll('#presets button').forEach(b => {
-    b.classList.toggle('active', b.dataset.preset === st.config.preset);
-  });
-  if (st.benchmark) {
-    document.getElementById('benchInfo').textContent =
-      `Auto-Benchmark: ${st.benchmark.best_mode.toUpperCase()} (${st.benchmark.best_agents_per_worker} agents/worker) @ ${st.benchmark.best_fps} physics FPS`;
-  }
-}
+@app.post("/api/jobs/{job_id}/kill")
+def api_job_kill(job_id: str) -> dict[str, Any]:
+    try:
+        return job_manager.kill_job(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-async function refreshChart() {
-  const data = await fetchJSON('/api/metrics?limit=300');
-  const cv = document.getElementById('chartCanvas');
-  const ctx = cv.getContext('2d');
-  ctx.clearRect(0, 0, cv.width, cv.height);
-  const pts = data.points || [];
-  if (!pts.length) {
-    ctx.fillStyle = '#8ea0c6';
-    ctx.font = '12px sans-serif';
-    ctx.fillText('No training metrics yet.', 14, 28);
-    return;
-  }
-  const pad = 24, w = cv.width - pad*2, h = cv.height - pad*2;
-  ctx.strokeStyle = '#27345a'; ctx.strokeRect(pad, pad, w, h);
-  ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2; ctx.beginPath();
-  pts.forEach((p, i) => {
-    const x = pad + (pts.length === 1 ? w/2 : i/(pts.length-1)*w);
-    const y = pad + h - Math.min(100, Math.max(0, p.best_progress || 0))/100*h;
-    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-  });
-  ctx.stroke();
-  ctx.fillStyle = '#38bdf8'; ctx.font = '11px sans-serif';
-  ctx.fillText(`Best % (${pts[pts.length-1].best_progress}%)`, pad+4, pad+14);
-}
 
-function drawLevel(traj, anomalies) {
-  const cv = document.getElementById('mapCanvas');
-  const ctx = cv.getContext('2d');
-  ctx.clearRect(0, 0, cv.width, cv.height);
-  if (!levelData) return;
-  const xMin = -320, xMax = 240, yMin = -3020, yMax = 120;
-  const sx = x => 20 + (x - xMin)/(xMax - xMin)*(cv.width - 40);
-  const sy = y => 16 + (y - yMin)/(yMax - yMin)*(cv.height - 32);
+# ---------------------------------------------------------------------------
+# Checkpoints & Rendered Videos Gallery
+# ---------------------------------------------------------------------------
 
-  // Terrain cells
-  ctx.fillStyle = '#334155';
-  for (const [cx, cy] of (levelData.terrain_cells || [])) {
-    ctx.fillRect(sx(cx*8), sy(cy*8), Math.max(2, 8*(cv.width-40)/(xMax-xMin)), Math.max(1.5, 8*(cv.height-32)/(yMax-yMin)));
-  }
-  // Special tiles
-  const cols = {water_block:'#38bdf8', fireplace:'#fb923c', freezer_block:'#a5f3fc', cloud_block:'#e2e8f0', spring:'#4ade80'};
-  for (const t of (levelData.special_tiles || [])) {
-    ctx.fillStyle = cols[t.type] || '#fff';
-    ctx.fillRect(sx(t.x)-2, sy(t.y)-1, 4, 2);
-  }
-  // Spawn & Goal
-  ctx.fillStyle = '#facc15'; ctx.beginPath(); ctx.arc(sx(levelData.spawn.x), sy(levelData.spawn.y), 5, 0, Math.PI*2); ctx.fill();
-  ctx.fillStyle = '#34d399'; ctx.beginPath(); ctx.arc(sx(levelData.goal.cx), sy(levelData.goal.cy), 6, 0, Math.PI*2); ctx.fill();
+@app.get("/api/checkpoints")
+def api_checkpoints() -> dict[str, Any]:
+    if not CHECKPOINTS_DIR.exists():
+        return {"checkpoints": []}
+    out: list[dict[str, Any]] = []
+    for p in sorted(CHECKPOINTS_DIR.glob("*.pt"), key=lambda x: x.stat().st_mtime, reverse=True):
+        st = p.stat()
+        key = str(p)
+        cached = _ckpt_cache.get(key)
+        if cached and cached[0] == st.st_mtime:
+            meta = cached[1]
+        else:
+            meta = {}
+            try:
+                ckpt = torch.load(p, map_location="cpu", weights_only=False)
+                meta = {
+                    "global_step": int(ckpt.get("global_step", 0)),
+                    "iteration": int(ckpt.get("iteration", 0)),
+                    "best_progress": round(float(ckpt.get("best_progress", 0.0)), 2),
+                    "best_completion_frames": ckpt.get("best_completion_frames"),
+                    "preset": ckpt.get("preset", ""),
+                    "workers": ckpt.get("workers"),
+                }
+            except Exception:
+                meta = {"error": "unreadable"}
+            _ckpt_cache[key] = (st.st_mtime, meta)
+        out.append(
+            {
+                "name": p.name,
+                "size_mb": round(st.st_size / (1024.0**2), 2),
+                "modified_at": st.st_mtime,
+                **meta,
+            }
+        )
+    return {"checkpoints": out}
 
-  // Trajectory overlay
-  if (traj && traj.length) {
-    ctx.lineWidth = 2;
-    for (let i = 1; i < traj.length; i++) {
-      ctx.strokeStyle = traj[i][2] ? '#38bdf8' : '#f472b6';
-      ctx.beginPath();
-      ctx.moveTo(sx(traj[i-1][0]), sy(traj[i-1][1]));
-      ctx.lineTo(sx(traj[i][0]), sy(traj[i][1]));
-      ctx.stroke();
-    }
-  }
-  // Anomaly markers
-  for (const a of (anomalies || [])) {
-    ctx.fillStyle = '#fb7185';
-    ctx.beginPath(); ctx.arc(sx(a.x), sy(a.y), 5, 0, Math.PI*2); ctx.fill();
-  }
-}
 
-async function refreshRuns() {
-  const q = encodeURIComponent(document.getElementById('searchQ').value);
-  const tag = encodeURIComponent(document.getElementById('tagFilter').value);
-  const data = await fetchJSON(`/api/runs?q=${q}&tag=${tag}`);
-  const sel = document.getElementById('tagFilter');
-  const curTag = sel.value;
-  sel.innerHTML = '<option value="">All tags</option>' + data.tags.map(t => `<option value="${t}" ${t===curTag?'selected':''}>${t}</option>`).join('');
+@app.get("/api/videos")
+def api_videos() -> dict[str, Any]:
+    if not RENDERS_DIR.exists():
+        return {"videos": []}
+    out: list[dict[str, Any]] = []
+    for p in sorted(RENDERS_DIR.glob("*.mp4"), key=lambda x: x.stat().st_mtime, reverse=True):
+        st = p.stat()
+        key = str(p)
+        cached = _video_probe_cache.get(key)
+        if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+            info = cached[2]
+        else:
+            try:
+                info = probe_video(p)
+            except Exception:
+                info = {"width": 0, "height": 0, "r_frame_rate": "", "has_audio": False, "duration_s": 0.0}
+            _video_probe_cache[key] = (st.st_mtime, st.st_size, info)
+        out.append(
+            {
+                "name": p.name,
+                "url": f"/api/videos/{p.name}",
+                "size_mb": round(st.st_size / (1024.0**2), 2),
+                "modified_at": st.st_mtime,
+                "width": info.get("width", 0),
+                "height": info.get("height", 0),
+                "r_frame_rate": info.get("r_frame_rate", ""),
+                "video_codec": info.get("video_codec", ""),
+                "has_audio": bool(info.get("has_audio", False)),
+                "audio_codec": info.get("audio_codec", ""),
+                "duration_s": round(float(info.get("duration_s", 0.0)), 2),
+            }
+        )
+    return {"videos": out}
 
-  const list = document.getElementById('runList');
-  list.innerHTML = data.runs.map(r => {
-    const badges = r.tags.slice(0,4).map(t => `<span class="badge ${t.startsWith('anomaly_')?'anom':(t==='first_completion'||t==='pb_fastest'?'done':'')}">${t}</span>`).join('');
-    const tstr = r.completed ? `${(r.completion_frames/60).toFixed(2)}s (${r.completion_frames}f)` : `${r.max_progress_pct}%`;
-    return `<div class="run-item ${selectedRun===r.run_id?'sel':''}" data-id="${r.run_id}">
-      <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;">
-        <span>${r.label}</span><span style="color:var(--accent)">${tstr}</span>
-      </div>
-      <div style="margin-top:4px;">${badges}</div>
-    </div>`;
-  }).join('');
-  list.querySelectorAll('.run-item').forEach(el => {
-    el.onclick = () => selectRun(el.dataset.id);
-  });
-}
 
-async function selectRun(id) {
-  selectedRun = id;
-  document.getElementById('btnWatch').disabled = false;
-  document.getElementById('btnRender').disabled = false;
-  const d = await fetchJSON(`/api/runs/${id}`);
-  drawLevel(d.trajectory, d.anomalies);
-  const al = document.getElementById('anomList');
-  al.innerHTML = (d.anomalies || []).length
-    ? d.anomalies.map(a => `<div class="anom-row"><strong style="color:var(--bad)">${a.tag}</strong> @ f${a.frame} (${a.time_s}s): ${a.detail}</div>`).join('')
-    : '<div style="color:var(--muted);padding:6px;">No anomalies flagged in this run.</div>';
-  refreshRuns();
-}
+def _safe_video_path(filename: str) -> Path:
+    if Path(filename).name != filename or ".." in filename or not filename.lower().endswith(".mp4"):
+        raise HTTPException(status_code=400, detail="Invalid video filename")
+    path = (RENDERS_DIR / filename).resolve()
+    if path.parent != RENDERS_DIR.resolve() or not path.exists():
+        raise HTTPException(status_code=404, detail=f"Video not found: {filename}")
+    return path
 
-document.querySelectorAll('#presets button').forEach(b => {
-  b.onclick = async () => {
-    await fetchJSON('/api/preset', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({preset: b.dataset.preset})});
-    refreshStatus();
-  };
-});
-document.getElementById('searchQ').oninput = refreshRuns;
-document.getElementById('tagFilter').onchange = refreshRuns;
-document.getElementById('btnWatch').onclick = () => selectedRun && fetchJSON(`/api/runs/${selectedRun}/watch`, {method:'POST'});
-document.getElementById('btnRender').onclick = async () => {
-  if (!selectedRun) return;
-  const job = await fetchJSON(`/api/runs/${selectedRun}/render`, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({hud:true})});
-  alert(`Render started (job ${job.job_id}) -> ${job.output}`);
-};
 
-(async () => {
-  levelData = await fetchJSON('/api/level');
-  drawLevel([], []);
-  await Promise.all([refreshStatus(), refreshChart(), refreshRuns()]);
-  setInterval(() => { refreshStatus(); refreshChart(); refreshRuns(); }, 3000);
-})();
-</script>
-</body>
-</html>
-"""
+@app.get("/api/videos/{filename}")
+def api_video_stream(filename: str) -> FileResponse:
+    path = _safe_video_path(filename)
+    return FileResponse(path, media_type="video/mp4", filename=filename)
+
+
+@app.delete("/api/videos/{filename}")
+def api_video_delete(filename: str) -> dict[str, Any]:
+    path = _safe_video_path(filename)
+    _video_probe_cache.pop(str(path), None)
+    path.unlink()
+    return {"deleted": filename}
 
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard_index() -> HTMLResponse:
-    return HTMLResponse(content=DASHBOARD_HTML)
+    html_path = STATIC_DIR / "dashboard.html"
+    return HTMLResponse(content=html_path.read_text(encoding="utf-8"))

@@ -29,7 +29,7 @@ class ArchiveCell:
 class GoExploreArchive:
     """Frontier archive storing interesting states (furthest cells, frozen water, high velocity)."""
 
-    def __init__(self, max_cells: int = 256, seed: int = 0) -> None:
+    def __init__(self, max_cells: int = 2048, seed: int = 0) -> None:
         self.max_cells = max_cells
         self.cells: dict[tuple[int, int, int, int], ArchiveCell] = {}
         self.rng = random.Random(seed)
@@ -86,7 +86,7 @@ class GoExploreArchive:
         if not self.cells:
             return None
         items = list(self.cells.values())
-        weights = [max(0.1, (1.0 + c.progress_pct * 0.08) / math.sqrt(c.visits)) for c in items]
+        weights = [max(0.1, (1.0 + (c.progress_pct ** 1.35) * 0.2) / math.sqrt(c.visits)) for c in items]
         chosen = self.rng.choices(items, weights=weights, k=1)[0]
         chosen.visits += 1
         return chosen
@@ -114,7 +114,7 @@ class GodotVecEnv:
         self.level_map = level_map or LevelMap()
         self.rng = random.Random(seed)
 
-        self.archive = GoExploreArchive(max_cells=256, seed=seed)
+        self.archive = GoExploreArchive(max_cells=2048, seed=seed)
         self.visit_counts: dict[tuple[int, int, int, int], int] = {}
 
         # Launch workers in parallel for fast startup
@@ -311,14 +311,14 @@ class GodotVecEnv:
         return obs, rewards, dones, finished_episodes
 
     def trim_memory(self) -> None:
-        if len(self.archive.cells) > 128:
+        if len(self.archive.cells) > 1024:
             sorted_cells = sorted(
                 self.archive.cells.items(),
                 key=lambda kv: kv[1].score,
                 reverse=True,
-            )[:128]
+            )[:1024]
             self.archive.cells = dict(sorted_cells)
-        if len(self.visit_counts) > 50_000:
+        if len(self.visit_counts) > 200_000:
             self.visit_counts = {k: v for k, v in self.visit_counts.items() if v >= 2}
 
     def close(self) -> None:

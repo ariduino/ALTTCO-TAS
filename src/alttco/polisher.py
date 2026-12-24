@@ -10,6 +10,7 @@ from __future__ import annotations
 import concurrent.futures
 import math
 import random
+import signal
 import time
 from pathlib import Path
 from typing import Any
@@ -196,13 +197,16 @@ def _is_better(cand: dict[str, Any], best: dict[str, Any]) -> bool:
 def polish_replay(
     replay_path: Path | None = None,
     generations: int = 20,
+    max_runtime_min: float | None = None,
+    patience_gens: int | None = None,
+    target_seconds: float | None = None,
     population: int = 24,
     preset: str = DEFAULT_PRESET,
     cores: int | None = None,
     agents_per_worker: int = 4,
     seed: int = 123,
 ) -> dict[str, Any]:
-    """Run Stage 2 1-frame Evolutionary TAS Polisher."""
+    """Run Stage 2 1-frame Evolutionary TAS Polisher with multi-condition stop rules."""
     console = Console()
     rng = random.Random(seed)
     seed_file = _select_seed_replay(replay_path)
@@ -211,112 +215,175 @@ def polish_replay(
     if not base_actions:
         raise ValueError(f"Replay {seed_file} has zero frames")
 
+    gen_limit = generations if generations > 0 else None
+    runtime_limit_s = (max_runtime_min * 60.0) if (max_runtime_min is not None and max_runtime_min > 0) else None
+    patience_limit = patience_gens if (patience_gens is not None and patience_gens > 0) else None
+    target_frames = (target_seconds * 60.0) if (target_seconds is not None and target_seconds > 0) else None
+
     level_map = LevelMap()
     curator = RunCurator(level_map=level_map)
 
     n_workers = min(resolve_num_workers(preset, cores), max(1, math.ceil(population / agents_per_worker)))
     apw = max(1, agents_per_worker)
+    stop_desc = []
+    if gen_limit is not None:
+        stop_desc.append(f"gens={gen_limit}")
+    if runtime_limit_s is not None:
+        stop_desc.append(f"runtime={max_runtime_min:.2f}m")
+    if patience_limit is not None:
+        stop_desc.append(f"patience={patience_limit}")
+    if target_frames is not None:
+        stop_desc.append(f"target={target_seconds:.2f}s")
+    if not stop_desc:
+        stop_desc.append("until_stopped")
+
     console.print(
         f"[bold green]Stage 2 Evolutionary TAS Polisher[/] | seed=[cyan]{seed_file.name}[/] "
-        f"({len(base_actions)} frames) | gens={generations} pop={population} "
-        f"workers={n_workers}x{apw}"
+        f"({len(base_actions)} frames) | pop={population} workers={n_workers}x{apw} | "
+        f"stop=[yellow]{', '.join(stop_desc)}[/]"
     )
+
+    stop_requested = False
+    stop_reason: str | None = None
+
+    def _handle_sigint(signum: int, frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        console.print("\n[yellow]Stop requested (finishing current generation and keeping saved PBs)...[/]")
+
+    prev_handler = signal.signal(signal.SIGINT, _handle_sigint)
 
     t0 = time.perf_counter()
     best_actions = list(base_actions)
     best_metrics: dict[str, Any] | None = None
     improvements = 0
     saved_runs: list[dict[str, Any]] = []
+    gen = 0
+    no_improve_gens = 0
+    base_res: dict[str, Any] = {}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
-        workers = list(pool.map(lambda wid: GodotWorker(apw, wid), range(n_workers)))
-        try:
-            # Evaluate seed baseline
-            padded = [best_actions] + [best_actions] * (apw - 1)
-            base_res = _eval_batch_on_worker(workers[0], padded, level_map)[0]
-            best_metrics = base_res
-            seed_summary = (
-                f"DONE {base_res['completion_frames']}f"
-                if base_res["completed"]
-                else f"prog={base_res['max_progress_pct']:.2f}% @f{base_res['peak_progress_frame']}"
-            )
-            console.print(f"  [dim]Seed baseline:[/] {seed_summary}")
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+            workers = list(pool.map(lambda wid: GodotWorker(apw, wid), range(n_workers)))
+            try:
+                # Evaluate seed baseline
+                padded = [best_actions] + [best_actions] * (apw - 1)
+                base_res = _eval_batch_on_worker(workers[0], padded, level_map)[0]
+                best_metrics = base_res
+                seed_summary = (
+                    f"DONE {base_res['completion_frames']}f"
+                    if base_res["completed"]
+                    else f"prog={base_res['max_progress_pct']:.2f}% @f{base_res['peak_progress_frame']}"
+                )
+                console.print(f"  [dim]Seed baseline:[/] {seed_summary}")
 
-            for gen in range(1, generations + 1):
-                cands = [_mutate_actions(best_actions, rng) for _ in range(population)]
-                # Chunk across workers
-                batch_size = n_workers * apw
-                gen_best_act: list[int] | None = None
-                gen_best_met: dict[str, Any] = best_metrics
+                while stop_reason is None and not stop_requested:
+                    gen += 1
+                    cands = [_mutate_actions(best_actions, rng) for _ in range(population)]
+                    # Chunk across workers
+                    batch_size = n_workers * apw
+                    gen_best_act: list[int] | None = None
+                    gen_best_met: dict[str, Any] = best_metrics
 
-                for start in range(0, len(cands), batch_size):
-                    sub = cands[start : start + batch_size]
-                    futs = []
-                    active_chunks: list[list[int]] = []
-                    for wid in range(n_workers):
-                        chunk = sub[wid * apw : (wid + 1) * apw]
-                        if not chunk:
-                            break
-                        padded_chunk = chunk + [chunk[-1]] * (apw - len(chunk))
-                        futs.append((wid, len(chunk), pool.submit(_eval_batch_on_worker, workers[wid], padded_chunk, level_map)))
-                        active_chunks.extend(chunk)
-                    offset = 0
-                    for _wid, real_len, fut in futs:
-                        res_list = fut.result()
-                        for j in range(real_len):
-                            met = res_list[j]
-                            if _is_better(met, gen_best_met):
-                                gen_best_met = met
-                                gen_best_act = active_chunks[offset + j]
-                        offset += real_len
+                    for start in range(0, len(cands), batch_size):
+                        sub = cands[start : start + batch_size]
+                        futs = []
+                        active_chunks: list[list[int]] = []
+                        for wid in range(n_workers):
+                            chunk = sub[wid * apw : (wid + 1) * apw]
+                            if not chunk:
+                                break
+                            padded_chunk = chunk + [chunk[-1]] * (apw - len(chunk))
+                            futs.append((wid, len(chunk), pool.submit(_eval_batch_on_worker, workers[wid], padded_chunk, level_map)))
+                            active_chunks.extend(chunk)
+                        offset = 0
+                        for _wid, real_len, fut in futs:
+                            res_list = fut.result()
+                            for j in range(real_len):
+                                met = res_list[j]
+                                if _is_better(met, gen_best_met):
+                                    gen_best_met = met
+                                    gen_best_act = active_chunks[offset + j]
+                            offset += real_len
 
-                if gen_best_act is not None:
-                    # Clean single-player global-Input verification from frame 0
-                    cur_res = curator.evaluate_and_curate(
-                        gen_best_act,
-                        iteration=gen,
-                        source="polish",
-                        extra_tags=["polished"],
-                        label=f"Polished Gen {gen}",
-                        force_save=True,
-                    )
-                    if cur_res is not None:
-                        ent = cur_res["entry"]
-                        verified_met = {
-                            "completed": ent["completed"],
-                            "completion_frames": ent["completion_frames"],
-                            "max_progress_pct": ent["max_progress_pct"],
-                            "peak_progress_frame": gen_best_met["peak_progress_frame"],
-                        }
-                        if _is_better(verified_met, best_metrics):
-                            best_actions = (
-                                gen_best_act[: ent["completion_frames"]]
-                                if ent["completed"] and ent["completion_frames"] is not None
-                                else gen_best_act
-                            )
-                            best_metrics = verified_met
-                            improvements += 1
-                            saved_runs.append(ent)
-                            msg = (
-                                f"DONE {ent['completion_frames']}f ({ent['frame0_seconds']:.3f}s)"
-                                if ent["completed"]
-                                else f"prog={ent['max_progress_pct']:.2f}% @f{verified_met['peak_progress_frame']}"
-                            )
-                            console.print(f"  [bold green]gen {gen:02d} NEW PB:[/] {msg} -> {ent['run_id']}")
-                elif gen % 5 == 0 or gen == generations:
-                    console.print(f"  [dim]gen {gen:02d}: no improvement[/]")
-        finally:
-            for w in workers:
-                w.close()
+                    improved_this_gen = False
+                    if gen_best_act is not None:
+                        # Clean single-player global-Input verification from frame 0
+                        cur_res = curator.evaluate_and_curate(
+                            gen_best_act,
+                            iteration=gen,
+                            source="polish",
+                            extra_tags=["polished"],
+                            label=f"Polished Gen {gen}",
+                            force_save=True,
+                        )
+                        if cur_res is not None:
+                            ent = cur_res["entry"]
+                            verified_met = {
+                                "completed": ent["completed"],
+                                "completion_frames": ent["completion_frames"],
+                                "max_progress_pct": ent["max_progress_pct"],
+                                "peak_progress_frame": gen_best_met["peak_progress_frame"],
+                            }
+                            if _is_better(verified_met, best_metrics):
+                                best_actions = (
+                                    gen_best_act[: ent["completion_frames"]]
+                                    if ent["completed"] and ent["completion_frames"] is not None
+                                    else gen_best_act
+                                )
+                                best_metrics = verified_met
+                                improvements += 1
+                                improved_this_gen = True
+                                saved_runs.append(ent)
+                                msg = (
+                                    f"DONE {ent['completion_frames']}f ({ent['frame0_seconds']:.3f}s)"
+                                    if ent["completed"]
+                                    else f"prog={ent['max_progress_pct']:.2f}% @f{verified_met['peak_progress_frame']}"
+                                )
+                                console.print(f"  [bold green]gen {gen:02d} NEW PB:[/] {msg} -> {ent['run_id']}")
+
+                    if improved_this_gen:
+                        no_improve_gens = 0
+                    else:
+                        no_improve_gens += 1
+                        if gen % 5 == 0 or (gen_limit is not None and gen == gen_limit):
+                            console.print(f"  [dim]gen {gen:02d}: no improvement (patience {no_improve_gens})[/]")
+
+                    elapsed_now = time.perf_counter() - t0
+                    if stop_requested:
+                        stop_reason = "manual_stop"
+                    elif runtime_limit_s is not None and elapsed_now >= runtime_limit_s:
+                        stop_reason = "max_runtime"
+                    elif gen_limit is not None and gen >= gen_limit:
+                        stop_reason = "max_generations"
+                    elif (
+                        target_frames is not None
+                        and best_metrics.get("completed")
+                        and best_metrics.get("completion_frames") is not None
+                        and int(best_metrics["completion_frames"]) <= target_frames
+                    ):
+                        stop_reason = "target_time"
+                    elif patience_limit is not None and no_improve_gens >= patience_limit:
+                        stop_reason = "patience"
+            finally:
+                for w in workers:
+                    w.close()
+    finally:
+        signal.signal(signal.SIGINT, prev_handler)
+
+    if stop_reason is None and stop_requested:
+        stop_reason = "manual_stop"
 
     elapsed = time.perf_counter() - t0
     return {
         "seed": str(seed_file),
-        "generations": generations,
+        "generations": gen,
         "population": population,
         "improvements": improvements,
         "seed_metrics": base_res,
         "best_metrics": best_metrics,
         "saved_runs": saved_runs,
         "elapsed_s": round(elapsed, 2),
+        "stopped_early": stop_requested or (stop_reason not in (None, "max_generations")),
+        "stop_reason": stop_reason or "max_generations",
     }

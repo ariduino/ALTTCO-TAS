@@ -1,0 +1,265 @@
+"""Comprehensive tests for ALTTCO TAS Dashboard v2 (Control Center)."""
+
+from __future__ import annotations
+
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+import psutil
+from fastapi.testclient import TestClient
+
+from alttco.config import CHECKPOINTS_DIR, RENDERS_DIR, TILE_SIZE
+from alttco.dashboard import app
+from alttco.level_inspector import SPECIAL_TYPE_ORDER, LevelMap
+from alttco.polisher import polish_replay
+from alttco.sync import verify_alttco_untouched
+from alttco.trainer import train_stage1
+
+
+def _godot_pids() -> set[int]:
+    pids: set[int] = set()
+    for p in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            cmd = " ".join(p.info.get("cmdline") or [])
+            if "Godot" in (p.info.get("name") or "") or "train_harness" in cmd:
+                pids.add(p.info["pid"])
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    return pids
+
+
+def test_vectorized_obs_matches_scalar_reference():
+    lm = LevelMap()
+    # Include spawn, mid-level near special tiles, active tile timer, and OOB coordinates
+    states = [
+        {
+            "x": lm.spawn_x,
+            "y": lm.spawn_y,
+            "vx": 12.5,
+            "vy": -150.0,
+            "facing_dir": 1,
+            "slide_dir": -1,
+            "on_floor": False,
+            "on_wall": True,
+            "is_frozen": False,
+            "can_release_jump": True,
+            "in_fireplace": False,
+            "freeze_time_left": 11.2,
+            "coyote_timer": 0.05,
+            "jump_buffer_timer": 0.02,
+            "active_tiles": {},
+        },
+        {
+            "x": -350.0,  # OOB left
+            "y": -500.0,
+            "vx": -100.0,
+            "vy": 200.0,
+            "facing_dir": -1,
+            "slide_dir": -1,
+            "on_floor": True,
+            "on_wall": False,
+            "is_frozen": True,
+            "can_release_jump": False,
+            "in_fireplace": True,
+            "freeze_time_left": 3.5,
+            "coyote_timer": 0.1,
+            "jump_buffer_timer": 0.0,
+            "active_tiles": {int(lm.special_id["water_block"][0]): 0.65},
+        },
+    ]
+    vec = lm.build_observations(states)
+    assert vec.shape == (2, 66)
+    assert vec.dtype == np.float32
+    assert np.all(np.isfinite(vec))
+
+    # Spot-check against scalar BFS, nearest tile, 5x5 patch, and raycasts
+    for i, st in enumerate(states):
+        dpx, gdx, gdy = lm.query_dist_and_grad(st["x"], st["y"])
+        assert math.isclose(vec[i, 14], dpx / lm.spawn_dist_px, abs_tol=1e-5)
+        assert math.isclose(vec[i, 15], gdx, abs_tol=1e-5)
+        assert math.isclose(vec[i, 16], gdy, abs_tol=1e-5)
+        base = 18
+        for tname in SPECIAL_TYPE_ORDER:
+            xy = lm.special_xy[tname]
+            d2 = (xy[:, 0] - st["x"]) ** 2 + (xy[:, 1] - st["y"]) ** 2
+            j = int(np.argmin(d2))
+            assert math.isclose(vec[i, base], np.clip((xy[j, 0] - st["x"]) / 128.0, -1, 1), abs_tol=1e-5)
+            assert math.isclose(vec[i, base + 1], np.clip((xy[j, 1] - st["y"]) / 128.0, -1, 1), abs_tol=1e-5)
+            base += 3
+        for r in range(8):
+            rdx, rdy = float(lm.RAY_DIRS[r, 0]), float(lm.RAY_DIRS[r, 1])
+            hit = 16
+            for s in range(1, 17):
+                wx = st["x"] + rdx * s * 4.0
+                wy = st["y"] + rdy * s * 4.0
+                if wx <= lm.wb_left or wx >= lm.wb_right:
+                    hit = s
+                    break
+                cgx = math.floor(wx / TILE_SIZE) - lm.min_cx
+                cgy = math.floor(wy / TILE_SIZE) - lm.min_cy
+                if 0 <= cgx < lm.width and 0 <= cgy < lm.height and lm.solid[cgy, cgx]:
+                    hit = s
+                    break
+            assert math.isclose(vec[i, 58 + r], hit / 16.0, abs_tol=1e-5)
+
+
+def test_trainer_and_polisher_stop_conditions():
+    # max_iterations=1
+    r1 = train_stage1(
+        preset="quiet",
+        cores=2,
+        agents_per_worker=4,
+        total_steps=None,
+        max_iterations=1,
+        rollout_len=16,
+        episode_max_frames=120,
+        no_caffeinate=True,
+    )
+    assert r1["stop_reason"] == "max_iterations"
+    assert r1["session_iterations"] == 1
+
+    # max_runtime_min tiny -> stops after 1st iter
+    r2 = train_stage1(
+        preset="quiet",
+        cores=2,
+        agents_per_worker=4,
+        total_steps=None,
+        max_runtime_min=0.0001,
+        rollout_len=16,
+        episode_max_frames=120,
+        no_caffeinate=True,
+    )
+    assert r2["stop_reason"] == "max_runtime"
+
+    # patience_iters=1 (when no improvement)
+    r3 = train_stage1(
+        preset="quiet",
+        cores=2,
+        agents_per_worker=4,
+        total_steps=None,
+        max_iterations=5,
+        patience_iters=1,
+        rollout_len=16,
+        episode_max_frames=120,
+        no_caffeinate=True,
+    )
+    assert r3["stop_reason"] in {"patience", "max_iterations"}
+
+    # polisher max_runtime_min & patience_gens
+    p1 = polish_replay(
+        generations=0,
+        max_runtime_min=0.0001,
+        population=8,
+        preset="quiet",
+        cores=2,
+        agents_per_worker=4,
+    )
+    assert p1["stop_reason"] == "max_runtime"
+    assert p1["generations"] >= 1
+
+    p2 = polish_replay(
+        generations=10,
+        patience_gens=1,
+        population=8,
+        preset="quiet",
+        cores=2,
+        agents_per_worker=4,
+    )
+    assert p2["stop_reason"] in {"patience", "max_generations"}
+
+
+def test_dashboard_v2_endpoints_and_managed_stop():
+    client = TestClient(app)
+
+    assert client.get("/api/health").json()["version"] == "2.0.0"
+
+    telem = client.get("/api/telemetry")
+    assert telem.status_code == 200
+    assert telem.json()["cpu_count"] >= 1
+
+    ckpts = client.get("/api/checkpoints")
+    assert ckpts.status_code == 200
+    assert len(ckpts.json()["checkpoints"]) >= 1
+
+    vids = client.get("/api/videos")
+    assert vids.status_code == 200
+    if vids.json()["videos"]:
+        vname = vids.json()["videos"][0]["name"]
+        rng = client.get(f"/api/videos/{vname}", headers={"Range": "bytes=0-1023"})
+        assert rng.status_code == 206
+        assert rng.headers.get("accept-ranges") == "bytes"
+        assert len(rng.content) == 1024
+
+    # Path traversal protection
+    assert client.get("/api/videos/..%2FPLAN.md").status_code in (400, 404)
+    assert client.delete("/api/videos/..%2FPLAN.md").status_code in (400, 404)
+
+    # Start inspect job via managed subprocess and wait
+    r_insp = client.post("/api/inspect/run")
+    assert r_insp.status_code == 200
+    insp_id = r_insp.json()["job_id"]
+    for _ in range(40):
+        st = client.get("/api/jobs").json()
+        j = next(x for x in st["jobs"] if x["job_id"] == insp_id)
+        if j["status"] in ("done", "error", "killed", "stopped"):
+            break
+        time.sleep(0.25)
+    assert j["status"] == "done"
+    logs = client.get(f"/api/jobs/{insp_id}/logs?since=0").json()
+    assert len(logs["lines"]) > 0
+
+    # Start unlimited Train job, verify live logs + lock (409 conflict), then graceful SIGINT stop
+    before_godot = _godot_pids()
+    r_tr = client.post(
+        "/api/train/start",
+        json={
+            "preset": "quiet",
+            "cores": 2,
+            "agents_per_worker": 4,
+            "rollout_len": 32,
+            "episode_max_frames": 180,
+            "no_caffeinate": True,
+        },
+    )
+    assert r_tr.status_code == 200
+    tr_id = r_tr.json()["job_id"]
+
+    # Second compute job must be rejected with 409 Conflict
+    r_conflict = client.post("/api/polish/start", json={"generations": 1, "population": 8, "preset": "quiet", "cores": 2})
+    assert r_conflict.status_code == 409
+
+    # Let it run a couple seconds so logs stream
+    time.sleep(2.5)
+    tr_logs = client.get(f"/api/jobs/{tr_id}/logs?since=0").json()
+    assert len(tr_logs["lines"]) > 0
+
+    # Graceful Stop (SIGINT)
+    r_stop = client.post(f"/api/jobs/{tr_id}/stop")
+    assert r_stop.status_code == 200
+    final_status = None
+    for _ in range(60):
+        jobs_d = client.get("/api/jobs").json()["jobs"]
+        j = next(x for x in jobs_d if x["job_id"] == tr_id)
+        if j["status"] in ("stopped", "done", "error", "killed"):
+            final_status = j["status"]
+            break
+        time.sleep(0.25)
+
+    assert final_status in ("stopped", "done"), f"Unexpected train stop status: {final_status}"
+    assert (CHECKPOINTS_DIR / "latest.pt").exists()
+
+    # Zero orphan Godot processes left behind!
+    time.sleep(0.5)
+    after_godot = _godot_pids()
+    assert not (after_godot - before_godot), f"Orphan Godot PIDs left: {after_godot - before_godot}"
+
+    # Verify new Dashboard HTML contains all 5 tabs
+    html = client.get("/").text
+    for marker in ("Overview &amp; Runs", "Train", "Polish", "Render &amp; Videos", "System &amp; Benchmark"):
+        assert marker in html
+
+    # Verify ALTTCO/ remains strictly read-only
+    ok, diff = verify_alttco_untouched()
+    assert ok, f"ALTTCO/ modified: {diff}"

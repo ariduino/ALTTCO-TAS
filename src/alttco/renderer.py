@@ -358,9 +358,15 @@ def watch_replay(
 
 
 def record_human_run(output_path: Path | None = None) -> Path:
-    """Launch Godot so a human can record a run strictly for ghost-race comparisons."""
+    """Launch Godot so a human can record a run strictly for ghost-race comparisons.
+
+    Automatically verifies and indexes the recorded run into runs/index.json with
+    tag 'human' so it appears immediately in the dashboard for Ghost Races.
+    """
     sync_game_project(force=False)
-    from .config import RUNS_DIR
+    from .config import RUNS_DIR, RUNS_INDEX_PATH
+    from .replay import ReplayData, upsert_index_entry
+    from .verifier import verify_replay_single_player
     import time
 
     out = Path(output_path).resolve() if output_path else (RUNS_DIR / f"human_{int(time.time())}.json")
@@ -381,4 +387,40 @@ def record_human_run(output_path: Path | None = None) -> Path:
         str(out),
     ]
     subprocess.run(cmd, check=False)
+
+    # Auto-verify and index recorded replay into runs/index.json
+    if out.exists():
+        try:
+            raw = load_replay(out)
+            rle = raw.get("inputs_rle", [])
+            actions = rle_decode(rle)
+            if actions:
+                ver = verify_replay_single_player(actions)
+                run_id = raw.get("run_id") or out.stem
+                replay = ReplayData(
+                    run_id=run_id,
+                    inputs_rle=rle,
+                    source="human",
+                    label=raw.get("label", "Human Run"),
+                    iteration=0,
+                    completed=bool(ver["completed"]),
+                    completion_frames=ver["completion_frames"],
+                    total_frames=len(actions),
+                    frame0_seconds=float(ver["frame0_seconds"]),
+                    ingame_timer_seconds=float(ver["ingame_timer_seconds"]),
+                    max_progress_pct=float(ver["max_progress_pct"]),
+                    peak_speed=float(ver["peak_speed"]),
+                    freeze_count=int(ver["freeze_count"]),
+                    tags=["human"],
+                    verified=True,
+                    meta={
+                        "note": "Recorded strictly for ghost-race benchmark comparison; never used in training.",
+                        "anomalies": [],
+                        "trajectory": ver["trajectory"],
+                    },
+                )
+                out.write_text(json.dumps(replay.to_dict(), indent=2), encoding="utf-8")
+                upsert_index_entry(replay.index_entry(out.name), RUNS_INDEX_PATH)
+        except Exception as exc:
+            print(f"Warning: could not auto-index human replay {out}: {exc}")
     return out
