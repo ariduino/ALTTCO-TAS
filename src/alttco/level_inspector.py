@@ -29,7 +29,7 @@ from .config import (
     WORK_DIR,
 )
 
-BFS_VERSION = 2
+BFS_VERSION = 3
 
 # Scene ID -> canonical ordering used in observation vector
 SPECIAL_TYPE_ORDER = [
@@ -226,38 +226,34 @@ def build_bfs_distance_map(level_data: dict[str, Any]) -> dict[str, Any]:
             elif st["scene_id"] == 6:
                 spring_mask[sgy, sgx] = 1
 
-    # Vertical height above nearest standable surface in the same column
-    h_above = np.full((height, width), 999, dtype=np.int32)
-    for x in range(width):
-        last_stand = -1
-        for y in range(height - 1, -1, -1):
-            if standable[y, x]:
-                last_stand = y
-                h_above[y, x] = 0
-            elif last_stand != -1:
-                h_above[y, x] = last_stand - y
-
-    # Parabolic jump arc reach off ledges across dx in [-4..4]
-    h_arc = h_above.copy()
-    for dx in range(-4, 5):
-        shifted = np.full_like(h_above, 999)
-        if dx < 0:
-            shifted[:, -dx:] = h_above[:, : width + dx]
-        elif dx > 0:
-            shifted[:, : width - dx] = h_above[:, dx:]
-        else:
-            shifted = h_above
-        extra = max(0, abs(dx) - 2)
-        h_arc = np.minimum(h_arc, shifted + extra)
+    # Exact launch-pad jump envelopes: a player can only jump upward from air cells
+    # directly above standable surfaces (terrain, water_block, cloud_block), never
+    # borrowing sideways jump support from ledges or walls.
+    launch_pad = np.zeros((height, width), dtype=np.uint8)
+    launch_pad[:-1, :] = (standable[1:, :] == 1) & (solid[:-1, :] == 0)
 
     # Spring boost envelope: 80 px spring = 10 tiles (+1 margin)
     spring_boost = np.zeros((height, width), dtype=np.uint8)
     sy_arr, sx_arr = np.nonzero(spring_mask)
     for sy, sx in zip(sy_arr.tolist(), sx_arr.tolist()):
-        spring_boost[max(0, sy - 11) : min(height, sy + 1), max(0, sx - 4) : min(width, sx + 5)] = 1
+        spring_boost[max(0, sy - 11) : min(height, sy + 1), max(0, sx - 5) : min(width, sx + 6)] = 1
 
-    # Normal max jump height is 45 px (5.625 tiles -> 6 tiles with margin)
-    can_climb = (h_arc <= 6) | (spring_boost > 0)
+    # Normal max jump height is 45 px; allow up to 5 tiles (40 px) climb per launch pad,
+    # blocked by solid ceilings/walls so gaps like 56 px properly route via stepping stones.
+    can_climb = (spring_boost > 0).copy()
+    lp_y, lp_x = np.nonzero(launch_pad)
+    for ly, lx in zip(lp_y.tolist(), lp_x.tolist()):
+        for up in range(5):
+            y = ly - up
+            if y < 0 or solid[y, lx]:
+                break
+            can_climb[y, lx] = True
+            for step_dir in (-1, 1):
+                for dx in range(1, 5):
+                    xx = lx + step_dir * dx
+                    if xx < 0 or xx >= width or solid[y, xx]:
+                        break
+                    can_climb[y, xx] = True
 
     sqrt2 = math.sqrt(2.0)
     neighbors = [
