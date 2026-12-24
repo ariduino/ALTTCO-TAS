@@ -491,6 +491,10 @@ class JobManager:
                         args.extend(["--patience-gens", str(int(chain_polish["patience_gens"]))])
                     if chain_polish.get("preset"):
                         args.extend(["--preset", str(chain_polish["preset"])])
+                    if chain_polish.get("cores") is not None:
+                        args.extend(["--cores", str(int(chain_polish["cores"]))])
+                    if chain_polish.get("no_caffeinate"):
+                        args.append("--no-caffeinate")
                     chained = self.start_job(
                         kind="polish",
                         cli_args=args,

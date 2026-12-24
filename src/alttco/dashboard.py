@@ -39,6 +39,74 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 _ckpt_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _archive_ckpt_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _video_probe_cache: dict[str, tuple[float, int, dict[str, Any]]] = {}
+# Cache ALTTCO/ SHA-256 check for 60s so 3-second polling doesn't hash 421 files 1,200x/hr
+_ro_cache: dict[str, Any] = {"ts": 0.0, "ok": True, "diff": {"file_count": 0}}
+# Incremental cache for metrics.jsonl: {path_str: {"size": int, "mtime": float, "points": list}}
+_metrics_cache: dict[str, dict[str, Any]] = {}
+
+
+def _get_readonly_status(force: bool = False) -> tuple[bool, dict[str, Any]]:
+    now = time.time()
+    if force or (now - float(_ro_cache["ts"])) >= 60.0 or _ro_cache["ts"] == 0.0:
+        ok_ro, diff_ro = verify_alttco_untouched()
+        _ro_cache["ts"] = now
+        _ro_cache["ok"] = ok_ro
+        _ro_cache["diff"] = diff_ro
+    return bool(_ro_cache["ok"]), dict(_ro_cache["diff"])
+
+
+def _parse_metric_line(line: str) -> dict[str, Any] | None:
+    if not line.strip():
+        return None
+    try:
+        d = json.loads(line)
+        if "frontier_peak_prog" not in d:
+            d["frontier_peak_prog"] = round(
+                max(
+                    float(d.get("iter_best_prog") or 0.0),
+                    float(d.get("best_progress") or 0.0),
+                ),
+                2,
+            )
+        return d
+    except Exception:
+        return None
+
+
+def _load_metrics_cached(mpath: Path) -> list[dict[str, Any]]:
+    if not mpath.exists():
+        _metrics_cache.pop(str(mpath), None)
+        return []
+    key = str(mpath)
+    st = mpath.stat()
+    size = st.st_size
+    mtime = st.st_mtime
+    ent = _metrics_cache.get(key)
+    if ent is not None and ent["size"] == size and ent["mtime"] == mtime:
+        return ent["points"]
+    if ent is not None and size > ent["size"]:
+        # Incremental tail read for newly appended JSONL lines
+        try:
+            with mpath.open("rb") as f:
+                f.seek(ent["size"])
+                chunk = f.read(size - ent["size"]).decode("utf-8", errors="ignore")
+            for ln in chunk.splitlines():
+                d = _parse_metric_line(ln)
+                if d is not None:
+                    ent["points"].append(d)
+            ent["size"] = size
+            ent["mtime"] = mtime
+            return ent["points"]
+        except Exception:
+            pass
+    # Full load (first read or file truncated/replaced)
+    pts: list[dict[str, Any]] = []
+    for ln in mpath.read_text(encoding="utf-8", errors="ignore").splitlines():
+        d = _parse_metric_line(ln)
+        if d is not None:
+            pts.append(d)
+    _metrics_cache[key] = {"size": size, "mtime": mtime, "points": pts}
+    return pts
 
 
 class PresetRequest(BaseModel):
@@ -71,9 +139,9 @@ class TrainStartRequest(BaseModel):
     patience_iters: int | None = None
     # Advanced hyperparameters
     rollout_len: int = 64
-    episode_max_frames: int = 1800
+    episode_max_frames: int = 4800
     action_repeat: int = 2
-    frontier_prob: float = 0.30
+    frontier_prob: float = 0.50
     max_ram_gb: float = DEFAULT_MAX_RAM_GB
     no_caffeinate: bool = False
     seed: int = 42
@@ -296,7 +364,7 @@ def api_status() -> dict[str, Any]:
             float(latest_m.get("archive_peak_prog") or 0.0),
         )
         archive_cells = int(latest_m.get("archive_cells") or 0)
-    ok_ro, diff_ro = verify_alttco_untouched()
+    ok_ro, diff_ro = _get_readonly_status(force=False)
     return {
         "cpu_count": CPU_COUNT,
         "presets": PRESETS,
@@ -358,51 +426,36 @@ def api_metrics(
     max_points: int = Query(400, ge=10, le=5000),
 ) -> dict[str, Any]:
     mpath = get_metrics_path()
-    if not mpath.exists():
+    all_pts = _load_metrics_cached(mpath)
+    if not all_pts:
         return {"points": [], "total_points": 0, "window": window or "limit"}
-    lines = mpath.read_text(encoding="utf-8").splitlines()
-    raw_lines = lines if window is not None else lines[-limit:]
-    pts: list[dict[str, Any]] = []
-    for line in raw_lines:
-        if not line.strip():
-            continue
-        try:
-            d = json.loads(line)
-            if "frontier_peak_prog" not in d:
-                d["frontier_peak_prog"] = round(
-                    max(
-                        float(d.get("iter_best_prog") or 0.0),
-                        float(d.get("best_progress") or 0.0),
-                    ),
-                    2,
-                )
-            pts.append(d)
-        except Exception:
-            pass
 
-    total_pts = len(pts)
-    if window and pts:
-        w = window.lower()
-        last_ts = float(pts[-1].get("ts", 0.0))
-        if w == "30m":
-            cutoff = last_ts - 1800.0
-            pts = [p for p in pts if float(p.get("ts", 0.0)) >= cutoff]
-        elif w == "2h":
-            cutoff = last_ts - 7200.0
-            pts = [p for p in pts if float(p.get("ts", 0.0)) >= cutoff]
-        elif w == "session":
-            start_idx = 0
-            for i in range(len(pts) - 1, 0, -1):
-                cur_si = pts[i].get("session_iter")
-                prev_si = pts[i - 1].get("session_iter")
-                gap = float(pts[i].get("ts", 0.0)) - float(pts[i - 1].get("ts", 0.0))
-                if (cur_si == 1) or (cur_si is not None and prev_si is not None and cur_si < prev_si) or gap > 600.0:
-                    start_idx = i
-                    break
-            pts = pts[start_idx:]
-        pts = _downsample_metrics(pts, max_points)
+    total_pts = len(all_pts)
+    if window is None:
+        return {"points": all_pts[-limit:], "total_points": total_pts, "window": "limit"}
 
-    return {"points": pts, "total_points": total_pts, "window": window or "limit"}
+    pts = all_pts
+    w = window.lower()
+    last_ts = float(pts[-1].get("ts", 0.0))
+    if w == "30m":
+        cutoff = last_ts - 1800.0
+        pts = [p for p in pts if float(p.get("ts", 0.0)) >= cutoff]
+    elif w == "2h":
+        cutoff = last_ts - 7200.0
+        pts = [p for p in pts if float(p.get("ts", 0.0)) >= cutoff]
+    elif w == "session":
+        start_idx = 0
+        for i in range(len(pts) - 1, 0, -1):
+            cur_si = pts[i].get("session_iter")
+            prev_si = pts[i - 1].get("session_iter")
+            gap = float(pts[i].get("ts", 0.0)) - float(pts[i - 1].get("ts", 0.0))
+            if (cur_si == 1) or (cur_si is not None and prev_si is not None and cur_si < prev_si) or gap > 600.0:
+                start_idx = i
+                break
+        pts = pts[start_idx:]
+    pts = _downsample_metrics(pts, max_points)
+
+    return {"points": pts, "total_points": total_pts, "window": window}
 
 
 @app.get("/api/level")
@@ -521,6 +574,8 @@ def api_train_start(req: TrainStartRequest) -> dict[str, Any]:
             "max_runtime_min": req.auto_polish.max_runtime_min,
             "patience_gens": req.auto_polish.patience_gens,
             "preset": req.auto_polish.preset or req.preset,
+            "cores": req.cores,
+            "no_caffeinate": req.no_caffeinate,
         }
 
     label = f"Train ({req.preset}{f', {req.cores}c' if req.cores else ''}{', resume' if req.resume else ''})"
@@ -573,6 +628,7 @@ def api_benchmark_start(req: BenchmarkStartRequest | None = None) -> dict[str, A
 
 @app.post("/api/inspect/run")
 def api_inspect_run() -> dict[str, Any]:
+    _ro_cache["ts"] = 0.0  # force fresh read-only check on next status poll
     return _start_or_409(kind="inspect", cli_args=["inspect"], label="Inspect Level & Verify Read-Only")
 
 

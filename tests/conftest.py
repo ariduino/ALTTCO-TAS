@@ -30,6 +30,8 @@ def isolate_mutable_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
     dashboard._ckpt_cache.clear()
     dashboard._archive_ckpt_cache.clear()
     dashboard._video_probe_cache.clear()
+    dashboard._metrics_cache.clear()
+    dashboard._ro_cache["ts"] = 0.0
     job_manager._proc_cache.clear()
 
     yield tmp_path
@@ -39,4 +41,6 @@ def isolate_mutable_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
     dashboard._ckpt_cache.clear()
     dashboard._archive_ckpt_cache.clear()
     dashboard._video_probe_cache.clear()
+    dashboard._metrics_cache.clear()
+    dashboard._ro_cache["ts"] = 0.0
     job_manager._proc_cache.clear()

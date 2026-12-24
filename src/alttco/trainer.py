@@ -36,6 +36,8 @@ from .config import (
     get_archive_points_path,
     get_checkpoints_dir,
     get_metrics_path,
+    get_runs_dir,
+    get_runs_index_path,
     resolve_num_workers,
 )
 from .curator import RunCurator
@@ -43,8 +45,10 @@ from .env import DEFAULT_MAX_ARCHIVE_PREFIX_FRAMES, GodotVecEnv
 from .ipc import GodotWorker
 from .level_inspector import LevelMap
 from .models import ActorCritic, RNDModule, RunningMeanStd
-from .replay import _atomic_write_json
+from .replay import _atomic_write_json, load_index, load_replay, rle_decode
 from .sync import sync_game_project
+
+SNAPSHOT_VERSION = 3
 
 
 def _resolve_devices(device_mode: str) -> tuple[str, torch.device, torch.device]:
@@ -93,61 +97,135 @@ def _prune_checkpoints(ckpt_dir: Path, keep_recent: int = 3) -> None:
             pass
 
 
+def _rle_chunks(prefix_bytes: bytes, max_chunk: int = 30) -> list[tuple[int, int]]:
+    """Group consecutive identical actions into (action, count) chunks for fast IPC stepping."""
+    out: list[tuple[int, int]] = []
+    n = len(prefix_bytes)
+    i = 0
+    while i < n:
+        act = int(prefix_bytes[i]) & 7
+        j = i + 1
+        limit = min(n, i + max_chunk)
+        while j < limit and (int(prefix_bytes[j]) & 7) == act:
+            j += 1
+        out.append((act, j - i))
+        i = j
+    return out
+
+
+def _seed_archive_from_verified_actions(
+    actions_list: list[bytes],
+    level_map: LevelMap,
+    step_interval_frames: int = 180,
+) -> list[tuple[dict[str, Any], bytes, bytes, float, float]]:
+    """Replay verified Frame-0 AI action sequences in a v3 worker and capture zero-drift split snapshots."""
+    snapshots: list[tuple[dict[str, Any], bytes, bytes, float, float]] = []
+    valid = [a for a in actions_list if a]
+    if not valid:
+        return snapshots
+    with GodotWorker(num_agents=1, worker_id=902) as w:
+        for seq in valid:
+            w.reset([0])
+            cur_f = 0
+            best_dist = float(level_map.spawn_dist_px)
+            next_split = step_interval_frames
+            next_prog_mark = 4.0
+            for act, rep in _rle_chunks(seq, max_chunk=24):
+                st = w.step(bytes([act]), repeat=rep)[0]
+                cur_f = int(st["frame"])
+                if st["completed"]:
+                    break
+                dpx, _, _ = level_map.query_dist_and_grad(st["x"], st["y"])
+                prog = float(level_map.progress_pct(dpx))
+                improved = dpx < best_dist - 12.0
+                if improved:
+                    best_dist = float(dpx)
+                should_snap = (
+                    (cur_f >= next_split and (st.get("on_floor") or cur_f >= next_split + 60))
+                    or (prog >= next_prog_mark and st.get("on_floor"))
+                    or (improved and prog >= 15.0 and len(snapshots) < 64)
+                )
+                if should_snap and cur_f <= len(seq):
+                    try:
+                        blob = w.snapshot(0)
+                        snapshots.append((dict(st), blob, bytes(seq[:cur_f]), float(dpx), prog))
+                        if cur_f >= next_split:
+                            next_split = cur_f + step_interval_frames
+                        if prog >= next_prog_mark:
+                            next_prog_mark = prog + 3.0
+                    except Exception:
+                        pass
+    return snapshots
+
+
 def _run_frame0_policy_eval(
     model_state_cpu: dict[str, torch.Tensor],
     level_map: LevelMap,
     max_frames: int,
     action_repeat: int,
 ) -> dict[str, Any]:
-    """Run a clean deterministic Frame-0 policy evaluation in an isolated worker."""
+    """Run clean Frame-0 evaluation (agent 0 = greedy argmax, agent 1 = low-temp stochastic)."""
     model = ActorCritic(OBS_DIM)
     model.load_state_dict(model_state_cpu)
     model.eval()
     rep = max(1, int(action_repeat))
-    actions = bytearray()
-    best_dist = float(level_map.spawn_dist_px)
-    best_prog = 0.0
-    next_snap_prog = 5.0
-    completed = False
+    actions_pair = [bytearray(), bytearray()]
+    best_prog = [0.0, 0.0]
+    next_snap_prog = [5.0, 5.0]
+    completed = [False, False]
+    done = [False, False]
+    cur_frames = [0, 0]
     snapshots: list[tuple[dict[str, Any], bytes, bytes, float, float]] = []
 
-    with GodotWorker(num_agents=1, worker_id=900) as w:
-        st = w.reset([0])[0]
-        cur_frame = 0
-        while cur_frame < max_frames and not completed:
-            obs = level_map.build_observations([st])
+    with GodotWorker(num_agents=2, worker_id=900) as w:
+        sts = w.reset(None)
+        while not (done[0] and done[1]):
+            obs = level_map.build_observations(sts)
             with torch.no_grad():
                 logits, _ = model(torch.from_numpy(obs))
-                act = int(torch.argmax(logits, dim=-1).item()) & 7
-            st = w.step(bytes([act]), repeat=rep)[0]
-            new_frame = int(st["frame"])
-            df = max(0, new_frame - cur_frame)
-            if df > 0:
-                actions.extend([act] * df)
-            cur_frame = new_frame
+                act0 = int(torch.argmax(logits[0]).item()) & 7
+                probs1 = torch.softmax(logits[1] / 0.5, dim=-1)
+                act1 = int(torch.multinomial(probs1, 1).item()) & 7
+            acts = [0 if done[0] else act0, 0 if done[1] else act1]
+            sts = w.step(bytes(acts), repeat=rep)
+            for idx in range(2):
+                if done[idx]:
+                    continue
+                st = sts[idx]
+                nf = int(st["frame"])
+                df = max(0, nf - cur_frames[idx])
+                if df > 0:
+                    actions_pair[idx].extend([acts[idx]] * df)
+                cur_frames[idx] = nf
+                dpx, _, _ = level_map.query_dist_and_grad(st["x"], st["y"])
+                prog = 100.0 if st["completed"] else float(level_map.progress_pct(dpx))
+                if prog > best_prog[idx]:
+                    best_prog[idx] = prog
+                if st["completed"]:
+                    completed[idx] = True
+                    done[idx] = True
+                elif nf >= max_frames:
+                    done[idx] = True
+                elif prog >= next_snap_prog[idx] and len(snapshots) < 10:
+                    try:
+                        blob = w.snapshot(idx)
+                        snapshots.append((dict(st), blob, bytes(actions_pair[idx]), float(dpx), float(prog)))
+                        next_snap_prog[idx] = prog + 5.0
+                    except Exception:
+                        pass
 
-            dpx, _, _ = level_map.query_dist_and_grad(st["x"], st["y"])
-            prog = 100.0 if st["completed"] else float(level_map.progress_pct(dpx))
-            if dpx < best_dist:
-                best_dist = float(dpx)
-            if prog > best_prog:
-                best_prog = prog
-            if st["completed"]:
-                completed = True
-                break
-            if prog >= next_snap_prog and len(snapshots) < 6:
-                try:
-                    blob = w.snapshot(0)
-                    snapshots.append((dict(st), blob, bytes(actions), float(dpx), float(prog)))
-                    next_snap_prog = prog + 5.0
-                except Exception:
-                    pass
+    # Pick the better of greedy vs low-temp stochastic
+    win_idx = 0
+    if completed[1] and (not completed[0] or len(actions_pair[1]) < len(actions_pair[0])):
+        win_idx = 1
+    elif not completed[0] and best_prog[1] > best_prog[0]:
+        win_idx = 1
 
     return {
-        "actions": bytes(actions),
-        "completed": completed,
-        "frames": len(actions),
-        "max_progress_pct": round(best_prog, 2),
+        "actions": bytes(actions_pair[win_idx]),
+        "completed": completed[win_idx],
+        "frames": len(actions_pair[win_idx]),
+        "max_progress_pct": round(best_prog[win_idx], 2),
         "snapshots": snapshots,
     }
 
@@ -156,7 +234,7 @@ def _run_frame0_resnap(
     cells_info: list[tuple[tuple[int, int, int, int], bytes, float]],
     level_map: LevelMap,
 ) -> list[dict[str, Any]]:
-    """Replay top Go-Explore action prefixes from Frame 0 and capture zero-drift snapshots."""
+    """Replay top Go-Explore action prefixes from Frame 0 using fast RLE-chunked stepping."""
     results: list[dict[str, Any]] = []
     if not cells_info:
         return results
@@ -173,14 +251,15 @@ def _run_frame0_resnap(
             completed = False
             comp_frame: int | None = None
 
-            # Replay exact 1-frame prefix from Frame 0
-            for idx_f, act in enumerate(prefix_bytes):
-                st = w.step(bytes([int(act) & 7]), repeat=1)[0]
+            # Fast RLE-grouped replay from Frame 0 (~10x fewer IPC round-trips, bit-exact physics)
+            for act, rep in _rle_chunks(prefix_bytes, max_chunk=30):
+                st = w.step(bytes([act]), repeat=rep)[0]
+                cur_f = int(st["frame"])
                 dpx, _, _ = level_map.query_dist_and_grad(st["x"], st["y"])
                 prog = 100.0 if st["completed"] else float(level_map.progress_pct(dpx))
                 if st["completed"]:
                     completed = True
-                    comp_frame = idx_f + 1
+                    comp_frame = cur_f
                     best_dist = 0.0
                     best_prog = 100.0
                     peak_idx = comp_frame
@@ -189,11 +268,10 @@ def _run_frame0_resnap(
                 if dpx < best_dist - 1e-3:
                     best_dist = float(dpx)
                     best_prog = float(prog)
-                    peak_idx = idx_f + 1
+                    peak_idx = cur_f
                     peak_st = dict(st)
-                    if peak_prog_should_snap := (best_prog >= old_prog - 3.0 or best_prog >= 10.0):
-                        if peak_prog_should_snap:
-                            peak_blob = w.snapshot(0)
+                    if best_prog >= old_prog - 3.0 or best_prog >= 10.0:
+                        peak_blob = w.snapshot(0)
 
             end_dpx, _, _ = level_map.query_dist_and_grad(st["x"], st["y"])
             end_prog = 100.0 if completed else float(level_map.progress_pct(end_dpx))
@@ -235,9 +313,9 @@ def train_stage1(
     target_pb_seconds: float | None = None,
     patience_iters: int | None = None,
     rollout_len: int = 64,
-    episode_max_frames: int = 1800,
+    episode_max_frames: int = 4800,
     action_repeat: int = 2,
-    frontier_prob: float = 0.30,
+    frontier_prob: float = 0.50,
     lr: float = 3e-4,
     max_ram_gb: float = DEFAULT_MAX_RAM_GB,
     resume: str | None = None,
@@ -317,6 +395,7 @@ def train_stage1(
     resume_env_state: dict[str, Any] | None = None
     ckpt_bfs_ver = level_map.bfs_version
     bfs_upgraded = False
+    snapshot_upgraded = False
 
     # Resume from checkpoint
     if resume:
@@ -334,13 +413,21 @@ def train_stage1(
         resume_env_state = ckpt.get("env_state")
         ckpt_bfs_ver = int(ckpt.get("bfs_version", 1))
         bfs_upgraded = ckpt_bfs_ver != level_map.bfs_version
+        ckpt_snap_ver = int(ckpt.get("snapshot_version", 2))
+        snapshot_upgraded = ckpt_snap_ver < SNAPSHOT_VERSION
         start_step = int(ckpt.get("global_step", 0))
         iteration = int(ckpt.get("iteration", 0))
-        best_progress = max(best_progress, float(ckpt.get("best_progress", 0.0)))
-        frontier_peak_prog = max(
-            best_progress,
-            float(ckpt.get("frontier_peak_prog", 0.0)),
-        )
+        if snapshot_upgraded:
+            # Legacy v2 archives had spawn-fireplace restore drift; keep weights/RND/visit_counts
+            # and rebuild the Go-Explore archive cleanly from verified Frame-0 AI runs.
+            best_progress = curator.best_progress_pct
+            frontier_peak_prog = best_progress
+        else:
+            best_progress = max(best_progress, float(ckpt.get("best_progress", 0.0)))
+            frontier_peak_prog = max(
+                best_progress,
+                float(ckpt.get("frontier_peak_prog", 0.0)),
+            )
         if ckpt.get("best_completion_frames") is not None:
             bcf = int(ckpt["best_completion_frames"])
             best_completion_frames = bcf if best_completion_frames is None else min(best_completion_frames, bcf)
@@ -348,7 +435,11 @@ def train_stage1(
         arch_n = len(resume_env_state.get("archive", [])) if isinstance(resume_env_state, dict) else 0
         console.print(
             f"[yellow]Resumed from {ckpt_path} at step {start_step:,}, iter {iteration}"
-            + (f" (restoring {arch_n} Go-Explore cells)[/]" if arch_n else "[/]")
+            + (
+                f" (upgrading snapshot v{ckpt_snap_ver}->v{SNAPSHOT_VERSION}: purging {arch_n} drifted v2 cells, keeping weights/RND/counts)[/]"
+                if snapshot_upgraded
+                else (f" (restoring {arch_n} Go-Explore cells)[/]" if arch_n else "[/]")
+            )
         )
 
     stop_requested = False
@@ -394,6 +485,7 @@ def train_stage1(
             "frontier_peak_prog": frontier_peak_prog,
             "best_completion_frames": best_completion_frames,
             "bfs_version": level_map.bfs_version,
+            "snapshot_version": SNAPSHOT_VERSION,
             "action_repeat": cur_action_repeat,
             "preset": preset,
             "workers": n_workers,
@@ -418,15 +510,41 @@ def train_stage1(
 
     completions_total = 0
     last_anomaly_curate_iter = -10**9
+    speedrun_mode_active = best_completion_frames is not None
     curate_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     eval_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     pending_curation_futs: list[concurrent.futures.Future] = []
     pending_eval_fut: concurrent.futures.Future | None = None
     pending_resnap_fut: concurrent.futures.Future | None = None
+    pending_seed_fut: concurrent.futures.Future | None = None
     frame0_eval_count = 0
     frame0_resnap_count = 0
 
-    def _reap_curation(wait_all: bool = False) -> int:
+    def _activate_speedrun_mode(env_ref: GodotVecEnv, cf: int, winning_actions: bytes | None = None) -> None:
+        nonlocal cur_action_repeat, ent_coef, rnd_coef, speedrun_mode_active, pending_seed_fut
+        pruned = env_ref.set_speedrun_target(cf)
+        cur_action_repeat = 1
+        ent_coef = 0.004
+        rnd_coef = 0.05
+        if not speedrun_mode_active:
+            speedrun_mode_active = True
+            console.print(
+                f"[bold magenta]Speedrun Optimization Mode active![/] PB={cf}f ({cf / 60.0:.2f}s) | "
+                f"1-frame 60Hz precision | pruned {pruned} slower cells | focusing on faster routes."
+            )
+        elif pruned > 0:
+            console.print(
+                f"  [green]Speedrun PB tightened to {cf}f ({cf / 60.0:.2f}s)[/] — pruned {pruned} slower archive cells."
+            )
+        if winning_actions and pending_seed_fut is None:
+            pending_seed_fut = eval_exec.submit(
+                _seed_archive_from_verified_actions,
+                [bytes(winning_actions)],
+                level_map,
+                180,
+            )
+
+    def _reap_curation(env_ref: GodotVecEnv, wait_all: bool = False) -> int:
         nonlocal best_progress, best_completion_frames
         done_count = 0
         still_running: list[concurrent.futures.Future] = []
@@ -446,6 +564,12 @@ def train_stage1(
                         cf = int(ent_meta["completion_frames"])
                         if best_completion_frames is None or cf < best_completion_frames:
                             best_completion_frames = cf
+                            try:
+                                rdata = load_replay(Path(res_c["path"]))
+                                win_acts = bytes(rle_decode(rdata["inputs_rle"]))
+                            except Exception:
+                                win_acts = None
+                            _activate_speedrun_mode(env_ref, cf, win_acts)
                     console.print(
                         f"  [magenta]Curated[/] {ent_meta['run_id']} "
                         f"prog={ent_meta['max_progress_pct']:.1f}% tags={ent_meta['tags']}"
@@ -456,7 +580,34 @@ def train_stage1(
         return done_count
 
     def _reap_eval_and_resnap(env_ref: GodotVecEnv, wait_all: bool = False) -> None:
-        nonlocal pending_eval_fut, pending_resnap_fut, frame0_eval_count, frame0_resnap_count
+        nonlocal pending_eval_fut, pending_resnap_fut, pending_seed_fut, frame0_eval_count, frame0_resnap_count
+        if pending_seed_fut is not None and (wait_all or pending_seed_fut.done()):
+            fut = pending_seed_fut
+            pending_seed_fut = None
+            try:
+                snaps = fut.result()
+                added = 0
+                for st_s, blob_s, pref_s, dpx_s, prog_s in snaps:
+                    if env_ref.archive.maybe_add(
+                        st_s,
+                        blob_s,
+                        pref_s,
+                        dpx_s,
+                        prog_s,
+                        interesting=True,
+                        best_completion_frames=env_ref.best_completion_frames,
+                    ):
+                        c = env_ref.archive.cells.get(env_ref.archive.cell_key(st_s))
+                        if c is not None:
+                            c.verified_frame0 = True
+                        added += 1
+                if added > 0:
+                    console.print(
+                        f"  [cyan]Seeded {added} zero-drift Frame-0 split cells into v3 archive[/]"
+                    )
+            except Exception as exc:
+                console.print(f"  [yellow]Archive split seed skipped:[/] {exc}")
+
         if pending_eval_fut is not None and (wait_all or pending_eval_fut.done()):
             fut = pending_eval_fut
             pending_eval_fut = None
@@ -464,11 +615,22 @@ def train_stage1(
                 ev = fut.result()
                 frame0_eval_count += 1
                 for st_s, blob_s, pref_s, dpx_s, prog_s in ev.get("snapshots", []):
-                    if env_ref.archive.maybe_add(st_s, blob_s, pref_s, dpx_s, prog_s, interesting=True):
+                    if env_ref.archive.maybe_add(
+                        st_s,
+                        blob_s,
+                        pref_s,
+                        dpx_s,
+                        prog_s,
+                        interesting=True,
+                        best_completion_frames=env_ref.best_completion_frames,
+                    ):
                         c = env_ref.archive.cells.get(env_ref.archive.cell_key(st_s))
                         if c is not None:
                             c.verified_frame0 = True
-                if ev["actions"] and (ev["completed"] or ev["max_progress_pct"] > best_progress + 0.25):
+                if ev["actions"] and (
+                    (ev["completed"] and (best_completion_frames is None or ev["frames"] < best_completion_frames))
+                    or (best_completion_frames is None and ev["max_progress_pct"] > best_progress + 0.25)
+                ):
                     pending_curation_futs.append(
                         curate_exec.submit(
                             curator.evaluate_and_curate,
@@ -497,19 +659,21 @@ def train_stage1(
                     peak_prog = rr["peak_prog"]
                     end_prog = rr["end_prog"]
                     if rr["completed"]:
-                        pending_curation_futs.append(
-                            curate_exec.submit(
-                                curator.evaluate_and_curate,
-                                bytes(rr["end_prefix"]),
-                                iteration,
-                                "train",
-                                ["resnap_frame0"],
-                                f"Frame-0 Re-Snap Win (it {iteration})",
-                                True,
-                                True,
-                                0,
+                        cf = rr.get("completion_frames")
+                        if best_completion_frames is None or (cf is not None and cf < best_completion_frames):
+                            pending_curation_futs.append(
+                                curate_exec.submit(
+                                    curator.evaluate_and_curate,
+                                    bytes(rr["end_prefix"]),
+                                    iteration,
+                                    "train",
+                                    ["resnap_frame0"],
+                                    f"Frame-0 Re-Snap Win (it {iteration})",
+                                    True,
+                                    True,
+                                    0,
+                                )
                             )
-                        )
                     elif end_prog >= old_prog - 2.5 and rr["end_blob"] is not None:
                         cell = env_ref.archive.cells.get(orig_key)
                         if cell is not None:
@@ -529,11 +693,12 @@ def train_stage1(
                                 rr["peak_dpx"],
                                 peak_prog,
                                 interesting=True,
+                                best_completion_frames=env_ref.best_completion_frames,
                             )
                             c_new = env_ref.archive.cells.get(env_ref.archive.cell_key(rr["peak_st"]))
                             if c_new is not None:
                                 c_new.verified_frame0 = True
-                    if not rr["completed"] and peak_prog > best_progress + 0.25 and rr["peak_prefix"]:
+                    if not rr["completed"] and best_completion_frames is None and peak_prog > best_progress + 0.25 and rr["peak_prefix"]:
                         pending_curation_futs.append(
                             curate_exec.submit(
                                 curator.evaluate_and_curate,
@@ -562,15 +727,51 @@ def train_stage1(
             max_archive_prefix_frames=max_archive_prefix_frames,
         ) as env:
             if resume_env_state is not None:
-                n_rescored = env.load_resume_state(resume_env_state, rescore_bfs=bfs_upgraded)
-                frontier_peak_prog = max(frontier_peak_prog, env.archive_peak_prog)
-                if bfs_upgraded:
-                    best_progress = max((c.progress_pct for c in env.archive.cells.values()), default=0.0)
-                    session_prev_best_prog = best_progress
-                    console.print(
-                        f"[cyan]BFS map upgraded v{ckpt_bfs_ver} -> v{level_map.bfs_version}; "
-                        f"re-scored {n_rescored} archive cells (PB baseline={best_progress:.2f}%)[/]"
+                if snapshot_upgraded:
+                    # Restore visit_counts only; drop drifted v2 archive blobs and re-seed from verified AI runs
+                    env.load_resume_state({"visit_counts": resume_env_state.get("visit_counts", {})}, rescore_bfs=False)
+                    idx_runs = load_index(get_runs_index_path()).get("runs", [])
+                    ai_runs = [
+                        r for r in idx_runs
+                        if r.get("source") != "human" and "human" not in (r.get("tags") or [])
+                    ]
+                    ai_runs.sort(
+                        key=lambda r: (
+                            0 if r.get("completed") else 1,
+                            r.get("completion_frames") if r.get("completed") and r.get("completion_frames") is not None else 10**9,
+                            -float(r.get("max_progress_pct", 0.0)),
+                        )
                     )
+                    seed_seqs: list[bytes] = []
+                    for r in ai_runs[:2]:
+                        rpath = get_runs_dir() / Path(r["file"]).name
+                        if rpath.exists():
+                            try:
+                                rd = load_replay(rpath)
+                                seq = bytes(rle_decode(rd.get("inputs_rle", [])))
+                                if seq:
+                                    seed_seqs.append(seq)
+                            except Exception:
+                                pass
+                    if seed_seqs:
+                        pending_seed_fut = eval_exec.submit(
+                            _seed_archive_from_verified_actions,
+                            seed_seqs,
+                            level_map,
+                            180,
+                        )
+                else:
+                    n_rescored = env.load_resume_state(resume_env_state, rescore_bfs=bfs_upgraded)
+                    frontier_peak_prog = max(frontier_peak_prog, env.archive_peak_prog)
+                    if bfs_upgraded:
+                        best_progress = max((c.progress_pct for c in env.archive.cells.values()), default=0.0)
+                        session_prev_best_prog = best_progress
+                        console.print(
+                            f"[cyan]BFS map upgraded v{ckpt_bfs_ver} -> v{level_map.bfs_version}; "
+                            f"re-scored {n_rescored} archive cells (PB baseline={best_progress:.2f}%)[/]"
+                        )
+            if best_completion_frames is not None:
+                _activate_speedrun_mode(env, best_completion_frames, None)
             obs = env.reset_all()
             n_envs = env.num_envs
 
@@ -698,7 +899,7 @@ def train_stage1(
 
                 # Reap any completed background curation / Frame-0 eval / re-snap jobs
                 _reap_eval_and_resnap(env, wait_all=False)
-                curated_count = _reap_curation(wait_all=False)
+                curated_count = _reap_curation(env, wait_all=False)
 
                 # Periodic Frame-0 re-snapping of top unverified frontier cells (async, non-blocking)
                 # eval_exec(max_workers=1) naturally serializes eval and resnap jobs without stalling workers.
@@ -729,16 +930,21 @@ def train_stage1(
                     and pending_eval_fut is None
                 ):
                     cpu_sd = {k: v.detach().cpu().clone() for k, v in model_train.state_dict().items()}
+                    eval_horizon = (
+                        min(max(episode_max_frames, 5400), best_completion_frames + 60)
+                        if best_completion_frames is not None
+                        else max(episode_max_frames, 5400)
+                    )
                     pending_eval_fut = eval_exec.submit(
                         _run_frame0_policy_eval,
                         cpu_sd,
                         level_map,
-                        episode_max_frames,
+                        eval_horizon,
                         cur_action_repeat,
                     )
 
-                # Submit completions, new PBs, throttled anomaly hints, and periodic milestones asynchronously
-                if finished_this_iter:
+                # Submit completions (strictly faster once won!), new PBs, throttled anomaly hints, and periodic milestones asynchronously
+                if finished_this_iter and len(pending_curation_futs) < 6:
                     candidates = sorted(
                         finished_this_iter,
                         key=lambda e: (0 if e["completed"] else 1, e["frames"] if e["completed"] else 10**9, -e["max_progress_pct"]),
@@ -746,22 +952,27 @@ def train_stage1(
                     to_check: list[tuple[dict[str, Any], list[str]]] = []
                     best_ep = candidates[0]
                     is_milestone = (iteration % max(1, curate_every_iters) == 0)
-                    is_pb_or_win = (
-                        best_ep["completed"]
-                        or best_ep["max_progress_pct"] > best_progress + 0.5
+                    is_faster_win = best_ep["completed"] and (
+                        best_completion_frames is None or best_ep["frames"] < best_completion_frames
+                    )
+                    is_pb_prog = (
+                        best_completion_frames is None
+                        and best_ep["max_progress_pct"] > best_progress + 0.5
                     )
                     can_check_anomaly = (
                         len(pending_curation_futs) == 0
                         and (iteration - last_anomaly_curate_iter) >= 10
                     )
                     extra = ["milestone"] if is_milestone else []
-                    if is_pb_or_win or (is_milestone and len(pending_curation_futs) < 2):
+                    if is_faster_win or is_pb_prog or (is_milestone and len(pending_curation_futs) < 2):
                         to_check.append((best_ep, extra))
                     elif best_ep["anomaly_hint"] and can_check_anomaly:
                         to_check.append((best_ep, extra))
                         last_anomaly_curate_iter = iteration
                     for ep in candidates[1:]:
-                        if ep["completed"]:
+                        if ep["completed"] and (
+                            best_completion_frames is None or ep["frames"] < best_completion_frames
+                        ):
                             to_check.append((ep, []))
                             if len(to_check) >= 2:
                                 break
@@ -799,11 +1010,11 @@ def train_stage1(
                 arch_peak_now = env.archive_peak_prog
                 frontier_peak_prog = max(frontier_peak_prog, arch_peak_now, iter_best_prog, best_progress)
 
-                # Save checkpoint periodically (every 5 iters + first session iter) & prune old snapshots
-                if session_iters == 0 or iteration % 5 == 0:
+                # Save checkpoint periodically (every 10 iters + first session iter) & prune old snapshots
+                if session_iters == 0 or iteration % 10 == 0:
                     _save_ckpt(ckpt_dir / "latest.pt", env)
                     _export_live_archive_points(env)
-                if iteration % 5 == 0:
+                if iteration % 10 == 0:
                     _save_ckpt(ckpt_dir / f"ckpt_it{iteration:04d}.pt", env)
                     _prune_checkpoints(ckpt_dir, keep_recent=3)
 
@@ -889,7 +1100,7 @@ def train_stage1(
 
             # Drain pending async eval/resnap/curation jobs before saving final_run so index.json stays race-free
             _reap_eval_and_resnap(env, wait_all=True)
-            _reap_curation(wait_all=True)
+            _reap_curation(env, wait_all=True)
 
             # Save final_run snapshot (use best finished ep or current agent 0 action history)
             final_actions = last_best_ep["actions"] if last_best_ep else env.ep_actions[0]

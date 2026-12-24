@@ -98,7 +98,10 @@ class GoExploreArchive:
         dist_px: float,
         progress_pct: float,
         interesting: bool = False,
+        best_completion_frames: int | None = None,
     ) -> bool:
+        if best_completion_frames is not None and len(action_prefix) >= best_completion_frames:
+            return False
         key = self.cell_key(st)
         on_floor = bool(st.get("on_floor", False))
         # Bonus priority for furthest progress, grounded landings, frozen-on-water / velocity spikes
@@ -143,14 +146,69 @@ class GoExploreArchive:
             self.cells.pop(worst_key, None)
         return True
 
-    def sample(self) -> ArchiveCell | None:
+    def prune_slower_than(self, max_prefix_frames: int) -> int:
+        """Drop archive cells whose prefix is already >= current fastest completion."""
+        to_drop = [k for k, c in self.cells.items() if len(c.action_prefix) >= max_prefix_frames]
+        for k in to_drop:
+            self.cells.pop(k, None)
+        return len(to_drop)
+
+    def sample(self, best_completion_frames: int | None = None) -> ArchiveCell | None:
         if not self.cells:
             return None
         items = list(self.cells.values())
+
+        # Post-completion Speedrun Mode: prioritize fastest-pace split points that can beat PB
+        if best_completion_frames is not None:
+            fast_items = [c for c in items if len(c.action_prefix) < best_completion_frames]
+            if fast_items:
+                items = fast_items
+            if len(items) > 40 and self.rng.random() < 0.70:
+                def _pace_key(c: ArchiveCell) -> tuple[float, float]:
+                    secs = max(0.5, len(c.action_prefix) / float(PHYSICS_HZ))
+                    pace = c.progress_pct / secs
+                    return (pace * (1.0 + 0.015 * c.progress_pct), 1.0 if c.state.get("on_floor") else 0.0)
+
+                pool = heapq.nlargest(40, items, key=_pace_key)
+                weights = [
+                    max(0.05, (2.2 if c.state.get("on_floor") else 0.7) / math.sqrt(c.visits))
+                    for c in pool
+                ]
+                chosen = self.rng.choices(pool, weights=weights, k=1)[0]
+                chosen.visits += 1
+                return chosen
+
+        # Pre-completion Frontier Mode: spatially diversified leading-edge top-40 platforms
         if len(items) > 40 and self.rng.random() < 0.65:
-            pool = heapq.nlargest(40, items, key=lambda c: (c.progress_pct, c.score))
+            ranked = sorted(
+                items,
+                key=lambda c: (
+                    c.progress_pct,
+                    1 if c.state.get("on_floor") else 0,
+                    c.score,
+                    -len(c.action_prefix),
+                ),
+                reverse=True,
+            )
+            pool: list[ArchiveCell] = []
+            region_counts: dict[tuple[int, int], int] = {}
+            for c in ranked:
+                reg = (c.key[0] // 2, c.key[1] // 2)
+                rc = region_counts.get(reg, 0)
+                if rc < 2:
+                    pool.append(c)
+                    region_counts[reg] = rc + 1
+                    if len(pool) >= 40:
+                        break
+            if len(pool) < 40:
+                seen = {c.key for c in pool}
+                for c in ranked:
+                    if c.key not in seen:
+                        pool.append(c)
+                        if len(pool) >= 40:
+                            break
             weights = [
-                max(0.05, (2.0 if c.state.get("on_floor") else 0.7) / math.sqrt(c.visits))
+                max(0.05, (2.2 if c.state.get("on_floor") else 0.65) / math.sqrt(c.visits))
                 for c in pool
             ]
             chosen = self.rng.choices(pool, weights=weights, k=1)[0]
@@ -285,19 +343,22 @@ class GodotVecEnv:
         self,
         num_workers: int = 4,
         agents_per_worker: int = 4,
-        max_episode_frames: int = 2400,
-        frontier_prob: float = 0.30,
+        max_episode_frames: int = 4800,
+        frontier_prob: float = 0.50,
         action_repeat: int = 2,
         seed: int = 0,
         level_map: LevelMap | None = None,
         max_archive_prefix_frames: int = DEFAULT_MAX_ARCHIVE_PREFIX_FRAMES,
+        no_progress_frames: int = 1200,
     ) -> None:
         self.num_workers = max(1, int(num_workers))
         self.agents_per_worker = max(1, int(agents_per_worker))
         self.num_envs = self.num_workers * self.agents_per_worker
         self.max_episode_frames = max_episode_frames
         self.max_archive_prefix_frames = max(1, int(max_archive_prefix_frames))
-        self.frontier_budget_frames = min(max_episode_frames, 1800)
+        self.frontier_budget_frames = min(max_episode_frames, 2400)
+        self.no_progress_frames = max(120, min(max_episode_frames, int(no_progress_frames)))
+        self.best_completion_frames: int | None = None
         self.frontier_prob = frontier_prob
         self.action_repeat = max(1, int(action_repeat))
         self.level_map = level_map or LevelMap()
@@ -320,6 +381,7 @@ class GodotVecEnv:
         self.ep_best_prog: np.ndarray = np.zeros(self.num_envs, dtype=np.float32)
         self.ep_frames: np.ndarray = np.zeros(self.num_envs, dtype=np.int32)
         self.ep_steps_since_reset: np.ndarray = np.zeros(self.num_envs, dtype=np.int32)
+        self.ep_frames_since_progress: np.ndarray = np.zeros(self.num_envs, dtype=np.int32)
         self.ep_from_frontier: np.ndarray = np.zeros(self.num_envs, dtype=bool)
         self.ep_max_speed: np.ndarray = np.zeros(self.num_envs, dtype=np.float32)
         self.ep_had_anomaly_hint: list[bool] = [False] * self.num_envs
@@ -327,12 +389,25 @@ class GodotVecEnv:
         self.respawn_count: int = 0
         self.respawn_events: list[dict[str, Any]] = []
 
-        # Reward weights
+        # Reward weights (dynamically sharpened once first completion is achieved)
         self.w_prog = 0.05
         self.w_time = 0.002
         self.w_count_novelty = 0.15
         self.completion_base = 50.0
         self.completion_speed_bonus = 500.0
+
+    def set_speedrun_target(self, best_completion_frames: int | None) -> int:
+        """Activate/update post-completion speedrun optimization mode.
+
+        Prunes archive cells slower than current PB and sharpens time/speed incentives.
+        Returns number of slow archive cells pruned.
+        """
+        if best_completion_frames is None or best_completion_frames <= 0:
+            return 0
+        self.best_completion_frames = int(best_completion_frames)
+        self.w_time = 0.006
+        self.w_count_novelty = 0.04
+        return self.archive.prune_slower_than(self.best_completion_frames)
 
     @property
     def archive_peak_prog(self) -> float:
@@ -348,6 +423,7 @@ class GodotVecEnv:
         self.ep_best_prog[env_i] = 0.0
         self.ep_frames[env_i] = 0
         self.ep_steps_since_reset[env_i] = 0
+        self.ep_frames_since_progress[env_i] = 0
         self.ep_from_frontier[env_i] = False
         self.ep_max_speed[env_i] = 0.0
         self.ep_had_anomaly_hint[env_i] = False
@@ -461,8 +537,15 @@ class GodotVecEnv:
             # One-time high-water-mark BFS progress reward
             rew = -self.w_time * rep
             if dpx < self.ep_best_dist[i]:
-                rew += self.w_prog * float(self.ep_best_dist[i] - dpx)
+                gain_px = float(self.ep_best_dist[i] - dpx)
+                rew += self.w_prog * gain_px
+                if gain_px >= 4.0:
+                    self.ep_frames_since_progress[i] = 0
+                else:
+                    self.ep_frames_since_progress[i] += delta_frames
                 self.ep_best_dist[i] = dpx
+            else:
+                self.ep_frames_since_progress[i] += delta_frames
             if prog > self.ep_best_prog[i]:
                 self.ep_best_prog[i] = prog
 
@@ -484,7 +567,12 @@ class GodotVecEnv:
                 self.ep_had_anomaly_hint[i] = True
 
             # Go-Explore archive candidate
-            interesting = anomaly_hint or (st["is_frozen"] and st["on_floor"]) or (dpx < self.global_best_dist - 12.0)
+            interesting = (
+                anomaly_hint
+                or (st["is_frozen"] and st["on_floor"])
+                or (bool(st.get("active_tiles")) and st["on_floor"])
+                or (dpx < self.global_best_dist - 12.0)
+            )
             if dpx < self.global_best_dist:
                 self.global_best_dist = dpx
             existing_cell = self.archive.cells.get(ckey)
@@ -496,22 +584,43 @@ class GodotVecEnv:
             if not st["completed"] and (
                 existing_cell is None or interesting or wants_floor_upgrade
             ):
-                if len(self.ep_actions[i]) <= self.max_archive_prefix_frames:
-                    if len(snap_candidates) < 6 and (interesting or cnt == 1 or wants_floor_upgrade):
+                eff_prefix_cap = (
+                    min(self.max_archive_prefix_frames, self.best_completion_frames - 1)
+                    if self.best_completion_frames is not None
+                    else self.max_archive_prefix_frames
+                )
+                if len(self.ep_actions[i]) <= eff_prefix_cap:
+                    if interesting or cnt == 1 or wants_floor_upgrade:
                         snap_candidates.append((i, st, dpx, prog, interesting))
 
-            # Completion bonus
+            # Completion bonus (with extra PB-beating reward in Speedrun Mode)
             completed = bool(st["completed"])
             if completed:
-                secs = max(0.5, self.ep_frames[i] / float(PHYSICS_HZ))
+                cur_f = int(self.ep_frames[i])
+                secs = max(0.5, cur_f / float(PHYSICS_HZ))
                 rew += self.completion_base + self.completion_speed_bonus / secs
+                if self.best_completion_frames is not None and cur_f < self.best_completion_frames:
+                    rew += 200.0 + 2.0 * float(self.best_completion_frames - cur_f)
 
             rewards[i] = rew
 
+            pb_cutoff = (
+                self.best_completion_frames is not None
+                and self.ep_frames[i] >= self.best_completion_frames + 60
+            )
+            stagnated = self.ep_frames_since_progress[i] >= self.no_progress_frames
             if self.ep_from_frontier[i]:
-                timeout = self.ep_steps_since_reset[i] >= self.frontier_budget_frames
+                timeout = (
+                    self.ep_steps_since_reset[i] >= self.frontier_budget_frames
+                    or stagnated
+                    or pb_cutoff
+                )
             else:
-                timeout = self.ep_frames[i] >= self.max_episode_frames
+                timeout = (
+                    self.ep_frames[i] >= self.max_episode_frames
+                    or stagnated
+                    or pb_cutoff
+                )
 
             if completed or timeout:
                 dones[i] = True
@@ -530,14 +639,33 @@ class GodotVecEnv:
                 wid, aid = self._split_idx(i)
                 to_reset_by_worker.setdefault(wid, []).append(aid)
 
-        # Capture Go-Explore snapshots before resetting
+        # Capture top-6 highest-progress Go-Explore snapshots before resetting
+        # (sorting prevents low-index spawn agents from crowding out frontier breakthroughs!)
+        if len(snap_candidates) > 6:
+            snap_candidates.sort(
+                key=lambda item: (
+                    -item[3],  # highest progress_pct first
+                    0 if item[1].get("on_floor") else 1,
+                    0 if item[4] else 1,
+                )
+            )
+            snap_candidates = snap_candidates[:6]
+
         for env_i, st, dpx, prog, interesting in snap_candidates:
             if dones[env_i]:
                 continue
             wid, aid = self._split_idx(env_i)
             try:
                 blob = self.workers[wid].snapshot(aid)
-                self.archive.maybe_add(st, blob, self.ep_actions[env_i], dpx, prog, interesting)
+                self.archive.maybe_add(
+                    st,
+                    blob,
+                    self.ep_actions[env_i],
+                    dpx,
+                    prog,
+                    interesting,
+                    best_completion_frames=self.best_completion_frames,
+                )
             except (TimeoutError, ConnectionError, OSError) as exc:
                 r_states = self._respawn_worker(wid, reason=exc)
                 base = wid * self.agents_per_worker
@@ -560,7 +688,7 @@ class GodotVecEnv:
                         and self.rng.random() < self.frontier_prob
                     )
                     if use_frontier:
-                        cell = self.archive.sample()
+                        cell = self.archive.sample(best_completion_frames=self.best_completion_frames)
                         if cell is not None:
                             try:
                                 ok = self.workers[wid].restore(aid, cell.blob)
@@ -575,6 +703,7 @@ class GodotVecEnv:
                                 self.ep_actions[env_i] = bytearray(cell.action_prefix)
                                 self.ep_frames[env_i] = len(cell.action_prefix)
                                 self.ep_steps_since_reset[env_i] = 0
+                                self.ep_frames_since_progress[env_i] = 0
                                 self.ep_best_dist[env_i] = cell.best_dist_px
                                 self.ep_best_prog[env_i] = cell.progress_pct
                                 self.ep_from_frontier[env_i] = True

@@ -117,7 +117,9 @@ def test_archive_prefix_cap_36000_and_peak_prog():
 
 
 def test_resume_from_live_v2_checkpoint_read_only():
-    """Verify v3 resumes cleanly from live v2 checkpoints/latest.pt without modifying live files."""
+    """Verify v2->v3 resume preserves weights/RND/visit_counts, purges drifted v2 archive blobs,
+    writes snapshot_version=3, and v3->v3 resume preserves all v3 archive cells intact.
+    """
     live_ckpt = CHECKPOINTS_DIR / "latest.pt"
     if not live_ckpt.exists():
         return
@@ -132,7 +134,7 @@ def test_resume_from_live_v2_checkpoint_read_only():
         total_steps=None,
         max_iterations=1,
         rollout_len=16,
-        episode_max_frames=120,
+        episode_max_frames=180,
         resume=str(live_ckpt),
         no_caffeinate=True,
         eval_every_iters=0,
@@ -140,20 +142,72 @@ def test_resume_from_live_v2_checkpoint_read_only():
     )
     assert summary["iterations"] >= 10240
     assert summary["global_step"] > 233_726_976
-    assert summary["frontier_peak_prog"] >= 58.0
-    assert (get_checkpoints_dir() / "latest.pt").exists()
+    v3_ckpt_path = get_checkpoints_dir() / "latest.pt"
+    assert v3_ckpt_path.exists()
     assert get_archive_points_path().exists()
 
+    v3_ck = torch.load(v3_ckpt_path, map_location="cpu", weights_only=False)
+    assert v3_ck.get("snapshot_version") == 3
+    v3_arch_len = len(v3_ck["env_state"]["archive"])
+    assert v3_arch_len > 0
+    assert len(v3_ck["env_state"]["visit_counts"]) > 100  # preserved from v2
+
+    # Second resume (v3 -> v3): archive cells MUST be preserved (not purged!)
+    summary2 = train_stage1(
+        preset="quiet",
+        cores=1,
+        agents_per_worker=2,
+        total_steps=None,
+        max_iterations=1,
+        rollout_len=16,
+        episode_max_frames=180,
+        resume="latest",
+        no_caffeinate=True,
+        eval_every_iters=0,
+        resnap_every_iters=0,
+    )
+    assert summary2["iterations"] == summary["iterations"] + 1
+    v3_ck2 = torch.load(v3_ckpt_path, map_location="cpu", weights_only=False)
+    assert len(v3_ck2["env_state"]["archive"]) >= v3_arch_len
+
     rows = [json.loads(ln) for ln in get_metrics_path().read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert len(rows) == 1
-    assert "best_progress" in rows[0]
-    assert "frontier_peak_prog" in rows[0]
-    assert rows[0]["frontier_peak_prog"] >= 58.0
+    assert len(rows) == 2
+    assert "best_progress" in rows[-1]
+    assert "frontier_peak_prog" in rows[-1]
 
     # Live files MUST remain bit-for-bit untouched
     assert _sha256(live_ckpt) == h_ckpt_before
     assert _sha256(BENCHMARK_PATH) == h_bench_before
     assert _sha256(RUNS_INDEX_PATH) == h_idx_before
+
+
+def test_speedrun_optimization_mode_pruning_and_pace_sampling():
+    """Verify post-completion Speedrun Mode prunes slow cells, rejects slow prefixes,
+    and prioritizes fast-pace split cells.
+    """
+    arch = GoExploreArchive(max_cells=256, seed=7)
+    fast_st = {"x": -100.0, "y": -900.0, "vx": 0.0, "vy": 0.0, "is_frozen": False, "on_floor": True, "active_tiles": {}}
+    slow_st = {"x": -140.0, "y": -1100.0, "vx": 0.0, "vy": 0.0, "is_frozen": False, "on_floor": True, "active_tiles": {}}
+    arch.maybe_add(fast_st, b"fast", bytes([2] * 1200), 3000.0, 45.0)
+    arch.maybe_add(slow_st, b"slow", bytes([2] * 4200), 2500.0, 55.0)
+
+    pruned = arch.prune_slower_than(3600)
+    assert pruned == 1
+    assert arch.cell_key(fast_st) in arch.cells
+    assert arch.cell_key(slow_st) not in arch.cells
+
+    # Rejects new cells >= best_completion_frames
+    assert not arch.maybe_add(slow_st, b"slow2", bytes([2] * 3600), 2500.0, 55.0, best_completion_frames=3600)
+    assert arch.maybe_add(slow_st, b"ok", bytes([2] * 2400), 2500.0, 55.0, best_completion_frames=3600)
+
+    with GodotVecEnv(num_workers=1, agents_per_worker=2, max_episode_frames=4800) as env:
+        env.archive.maybe_add(fast_st, b"f", bytes([2] * 1200), 3000.0, 45.0)
+        env.archive.maybe_add(slow_st, b"s", bytes([2] * 4500), 2500.0, 55.0)
+        n_pruned = env.set_speedrun_target(3000)
+        assert n_pruned == 1
+        assert env.best_completion_frames == 3000
+        assert env.w_time > 0.002
+        assert env.w_count_novelty < 0.15
 
 
 def test_frame0_eval_and_resnap_in_trainer():
