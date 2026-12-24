@@ -1,0 +1,322 @@
+"""Stage 2 1-Frame (60 Hz) Evolutionary TAS Polisher.
+
+Mutates the top winning (or highest-progress) JSON input timeline directly at
+1-frame resolution across parallel headless multi-agent Godot workers and
+verifies every new PB from frame 0 in a clean single-player global-Input run.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import math
+import random
+import time
+from pathlib import Path
+from typing import Any
+
+from rich.console import Console
+
+from .config import DEFAULT_PRESET, RUNS_DIR, RUNS_INDEX_PATH, resolve_num_workers
+from .curator import RunCurator
+from .ipc import GodotWorker
+from .level_inspector import LevelMap
+from .replay import load_index, load_replay, rle_decode
+
+
+def _mutate_actions(base: list[int], rng: random.Random) -> list[int]:
+    """Apply TAS-grade 1-frame mutation operators."""
+    if not base:
+        return [rng.randint(0, 7) for _ in range(120)]
+    arr = list(base)
+    n = len(arr)
+    op = rng.choice(["trim", "shift_edge", "window_reroll", "socd_micro", "dup_frame"])
+
+    if op == "trim" and n > 20:
+        # Segment trim: delete 1-5 frames
+        k = rng.randint(1, min(5, n // 4))
+        start = rng.randint(0, n - k)
+        del arr[start : start + k]
+
+    elif op == "shift_edge" and n > 6:
+        # Shift a jump-hold / release / freeze-timing edge by +-1..5 frames
+        edges = [i for i in range(1, n) if arr[i] != arr[i - 1]]
+        if edges:
+            e = rng.choice(edges)
+            shift = rng.randint(1, 5)
+            direction = rng.choice([-1, 1])
+            new_val = arr[e] if direction < 0 else arr[e - 1]
+            lo = max(0, e - shift) if direction < 0 else e
+            hi = e if direction < 0 else min(n, e + shift)
+            for i in range(lo, hi):
+                arr[i] = new_val
+        else:
+            pos = rng.randint(0, n - 1)
+            arr[pos] ^= 4
+
+    elif op == "window_reroll" and n > 10:
+        # Local window re-roll (5-20 frames around springs/ledges/water blocks)
+        win = rng.randint(5, min(20, n))
+        start = rng.randint(0, n - win)
+        mode = rng.choice(["random_hold", "bias_right_jump", "bias_left_jump", "flip_jump"])
+        if mode == "random_hold":
+            i = start
+            while i < start + win:
+                m = rng.randint(0, 7)
+                d = rng.randint(1, min(8, start + win - i))
+                for j in range(i, i + d):
+                    arr[j] = m
+                i += d
+        elif mode == "bias_right_jump":
+            for i in range(start, start + win):
+                arr[i] = rng.choice([2, 6, 6, 2])
+        elif mode == "bias_left_jump":
+            for i in range(start, start + win):
+                arr[i] = rng.choice([1, 5, 5, 1])
+        else:
+            for i in range(start, start + win):
+                arr[i] ^= 4
+
+    elif op == "socd_micro" and n > 4:
+        # 1-3 frame SOCD or micro-button flip
+        start = rng.randint(0, n - 1)
+        length = rng.randint(1, min(3, n - start))
+        bit = rng.choice([1, 2, 4])
+        for i in range(start, start + length):
+            arr[i] ^= bit
+
+    elif op == "dup_frame":
+        # Insert 1-4 frames (for timing alignment around freeze/spring cooldowns)
+        pos = rng.randint(0, n - 1)
+        k = rng.randint(1, 4)
+        arr[pos:pos] = [arr[pos]] * k
+
+    return arr
+
+
+def _eval_batch_on_worker(
+    worker: GodotWorker,
+    candidates: list[list[int]],
+    level_map: LevelMap,
+) -> list[dict[str, Any]]:
+    """Evaluate len(candidates) == worker.num_agents replays in parallel from frame 0."""
+    n = worker.num_agents
+    max_len = max((len(c) for c in candidates), default=0)
+    worker.reset(None)
+
+    best_dist = [level_map.spawn_dist_px] * n
+    best_prog = [0.0] * n
+    best_prog_frame = [0] * n
+    completed = [False] * n
+    comp_frame: list[int | None] = [None] * n
+    peak_speed = [0.0] * n
+    done_flags = [False] * n
+
+    for f in range(max_len):
+        acts = [
+            (candidates[i][f] if (i < len(candidates) and f < len(candidates[i]) and not done_flags[i]) else 0)
+            for i in range(n)
+        ]
+        states = worker.step(acts, repeat=1)
+        all_done = True
+        for i in range(n):
+            if i >= len(candidates):
+                continue
+            st = states[i]
+            spd = math.hypot(st["vx"], st["vy"])
+            if spd > peak_speed[i]:
+                peak_speed[i] = spd
+            if st["completed"] and not completed[i]:
+                completed[i] = True
+                comp_frame[i] = f + 1
+                best_prog[i] = 100.0
+                best_prog_frame[i] = f
+                done_flags[i] = True
+            elif not completed[i]:
+                dpx, _, _ = level_map.query_dist_and_grad(st["x"], st["y"])
+                if dpx < best_dist[i] - 1e-3:
+                    best_dist[i] = dpx
+                    best_prog[i] = level_map.progress_pct(dpx)
+                    best_prog_frame[i] = f
+            if f + 1 >= len(candidates[i]):
+                done_flags[i] = True
+            if not done_flags[i]:
+                all_done = False
+        if all_done:
+            break
+
+    out: list[dict[str, Any]] = []
+    for i in range(len(candidates)):
+        out.append(
+            {
+                "completed": completed[i],
+                "completion_frames": comp_frame[i],
+                "max_progress_pct": best_prog[i],
+                "best_dist_px": best_dist[i],
+                "peak_progress_frame": best_prog_frame[i],
+                "peak_speed": peak_speed[i],
+                "total_frames": len(candidates[i]),
+            }
+        )
+    return out
+
+
+def _select_seed_replay(replay_path: Path | None) -> Path:
+    if replay_path is not None:
+        return Path(replay_path)
+    idx = load_index(RUNS_INDEX_PATH)
+    runs = idx.get("runs", [])
+    if not runs:
+        raise FileNotFoundError("No replays found in runs/index.json. Run `alttco train` first or pass --replay.")
+    runs_sorted = sorted(
+        runs,
+        key=lambda r: (
+            0 if r.get("completed") else 1,
+            r.get("completion_frames") if r.get("completed") and r.get("completion_frames") is not None else 10**9,
+            -float(r.get("max_progress_pct", 0.0)),
+        ),
+    )
+    return RUNS_DIR / runs_sorted[0]["file"]
+
+
+def _is_better(cand: dict[str, Any], best: dict[str, Any]) -> bool:
+    if cand["completed"] and not best["completed"]:
+        return True
+    if not cand["completed"] and best["completed"]:
+        return False
+    if cand["completed"] and best["completed"]:
+        return int(cand["completion_frames"]) < int(best["completion_frames"])
+    # Both uncompleted: maximize progress, break ties by fewer frames to peak progress
+    if cand["max_progress_pct"] > best["max_progress_pct"] + 0.05:
+        return True
+    if abs(cand["max_progress_pct"] - best["max_progress_pct"]) <= 0.05:
+        return int(cand["peak_progress_frame"]) < int(best["peak_progress_frame"])
+    return False
+
+
+def polish_replay(
+    replay_path: Path | None = None,
+    generations: int = 20,
+    population: int = 24,
+    preset: str = DEFAULT_PRESET,
+    cores: int | None = None,
+    agents_per_worker: int = 4,
+    seed: int = 123,
+) -> dict[str, Any]:
+    """Run Stage 2 1-frame Evolutionary TAS Polisher."""
+    console = Console()
+    rng = random.Random(seed)
+    seed_file = _select_seed_replay(replay_path)
+    seed_data = load_replay(seed_file)
+    base_actions = rle_decode(seed_data["inputs_rle"])
+    if not base_actions:
+        raise ValueError(f"Replay {seed_file} has zero frames")
+
+    level_map = LevelMap()
+    curator = RunCurator(level_map=level_map)
+
+    n_workers = min(resolve_num_workers(preset, cores), max(1, math.ceil(population / agents_per_worker)))
+    apw = max(1, agents_per_worker)
+    console.print(
+        f"[bold green]Stage 2 Evolutionary TAS Polisher[/] | seed=[cyan]{seed_file.name}[/] "
+        f"({len(base_actions)} frames) | gens={generations} pop={population} "
+        f"workers={n_workers}x{apw}"
+    )
+
+    t0 = time.perf_counter()
+    best_actions = list(base_actions)
+    best_metrics: dict[str, Any] | None = None
+    improvements = 0
+    saved_runs: list[dict[str, Any]] = []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+        workers = list(pool.map(lambda wid: GodotWorker(apw, wid), range(n_workers)))
+        try:
+            # Evaluate seed baseline
+            padded = [best_actions] + [best_actions] * (apw - 1)
+            base_res = _eval_batch_on_worker(workers[0], padded, level_map)[0]
+            best_metrics = base_res
+            seed_summary = (
+                f"DONE {base_res['completion_frames']}f"
+                if base_res["completed"]
+                else f"prog={base_res['max_progress_pct']:.2f}% @f{base_res['peak_progress_frame']}"
+            )
+            console.print(f"  [dim]Seed baseline:[/] {seed_summary}")
+
+            for gen in range(1, generations + 1):
+                cands = [_mutate_actions(best_actions, rng) for _ in range(population)]
+                # Chunk across workers
+                batch_size = n_workers * apw
+                gen_best_act: list[int] | None = None
+                gen_best_met: dict[str, Any] = best_metrics
+
+                for start in range(0, len(cands), batch_size):
+                    sub = cands[start : start + batch_size]
+                    futs = []
+                    active_chunks: list[list[int]] = []
+                    for wid in range(n_workers):
+                        chunk = sub[wid * apw : (wid + 1) * apw]
+                        if not chunk:
+                            break
+                        padded_chunk = chunk + [chunk[-1]] * (apw - len(chunk))
+                        futs.append((wid, len(chunk), pool.submit(_eval_batch_on_worker, workers[wid], padded_chunk, level_map)))
+                        active_chunks.extend(chunk)
+                    offset = 0
+                    for _wid, real_len, fut in futs:
+                        res_list = fut.result()
+                        for j in range(real_len):
+                            met = res_list[j]
+                            if _is_better(met, gen_best_met):
+                                gen_best_met = met
+                                gen_best_act = active_chunks[offset + j]
+                        offset += real_len
+
+                if gen_best_act is not None:
+                    # Clean single-player global-Input verification from frame 0
+                    cur_res = curator.evaluate_and_curate(
+                        gen_best_act,
+                        iteration=gen,
+                        source="polish",
+                        extra_tags=["polished"],
+                        label=f"Polished Gen {gen}",
+                        force_save=True,
+                    )
+                    if cur_res is not None:
+                        ent = cur_res["entry"]
+                        verified_met = {
+                            "completed": ent["completed"],
+                            "completion_frames": ent["completion_frames"],
+                            "max_progress_pct": ent["max_progress_pct"],
+                            "peak_progress_frame": gen_best_met["peak_progress_frame"],
+                        }
+                        if _is_better(verified_met, best_metrics):
+                            best_actions = (
+                                gen_best_act[: ent["completion_frames"]]
+                                if ent["completed"] and ent["completion_frames"] is not None
+                                else gen_best_act
+                            )
+                            best_metrics = verified_met
+                            improvements += 1
+                            saved_runs.append(ent)
+                            msg = (
+                                f"DONE {ent['completion_frames']}f ({ent['frame0_seconds']:.3f}s)"
+                                if ent["completed"]
+                                else f"prog={ent['max_progress_pct']:.2f}% @f{verified_met['peak_progress_frame']}"
+                            )
+                            console.print(f"  [bold green]gen {gen:02d} NEW PB:[/] {msg} -> {ent['run_id']}")
+                elif gen % 5 == 0 or gen == generations:
+                    console.print(f"  [dim]gen {gen:02d}: no improvement[/]")
+        finally:
+            for w in workers:
+                w.close()
+
+    elapsed = time.perf_counter() - t0
+    return {
+        "seed": str(seed_file),
+        "generations": generations,
+        "population": population,
+        "improvements": improvements,
+        "seed_metrics": base_res,
+        "best_metrics": best_metrics,
+        "saved_runs": saved_runs,
+        "elapsed_s": round(elapsed, 2),
+    }

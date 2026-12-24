@@ -1,0 +1,593 @@
+extends Node
+
+# Headless multi-agent training & Go-Explore harness for ALTTCO TAS.
+# Each agent runs inside its own isolated SubViewport(own_world_2d=true) with
+# UPDATE_DISABLED, synchronized at strict 60 Hz (--fixed-fps 60).
+#
+# Binary IPC protocol (little-endian):
+#   Header: uint8 cmd, uint32 payload_len
+#   CMD_STEP     (1): uint8 repeat, uint8[N] actions
+#   CMD_RESET    (2): uint16 count, uint16[count] agent_ids
+#   CMD_SNAPSHOT (3): uint16 agent_id  -> replies raw snapshot blob
+#   CMD_RESTORE  (4): uint16 agent_id, blob -> replies uint8 ok
+#   CMD_CLOSE    (5): quits cleanly
+#   CMD_HELLO    (0): replies uint16 num_agents, uint16 num_mutable_tiles
+
+const CMD_HELLO := 0
+const CMD_STEP := 1
+const CMD_RESET := 2
+const CMD_SNAPSHOT := 3
+const CMD_RESTORE := 4
+const CMD_CLOSE := 5
+
+const PLAYER_SCENE_PATH := "res://scenes/player.tscn"
+const LEVEL_SCENE_PATH := "res://scenes/level.tscn"
+const SPAWN_POS := Vector2(-65, -3)
+
+var _peer: StreamPeerTCP = null
+var _port: int = 0
+var _num_agents: int = 4
+
+var _level_scene: PackedScene
+var _player_scene: PackedScene
+
+# Per-agent dicts
+var _agents: Array = []
+var _waiting_for_step: bool = false
+var _repeat_rem: int = 0
+var _active_actions: PackedByteArray = PackedByteArray()
+var _in_step_reply_pending: bool = false
+var _ready_done: bool = false
+
+
+func _ready() -> void:
+	process_priority = 1000
+	get_tree().set_meta("tas_disable_scene_change", true)
+	Engine.physics_ticks_per_second = 60
+
+	_parse_args()
+	_silence_autoload_music()
+
+	_level_scene = load(LEVEL_SCENE_PATH)
+	_player_scene = load(PLAYER_SCENE_PATH)
+
+	for i in range(_num_agents):
+		_agents.append(_create_agent(i))
+
+	_connect_ipc()
+	_ipc_loop()
+	_ready_done = true
+
+
+func _parse_args() -> void:
+	var args := OS.get_cmdline_user_args()
+	var i := 0
+	while i < args.size():
+		var a := args[i]
+		if a == "--port" and i + 1 < args.size():
+			_port = int(args[i + 1])
+			i += 2
+		elif a == "--agents" and i + 1 < args.size():
+			_num_agents = max(1, int(args[i + 1]))
+			i += 2
+		else:
+			i += 1
+
+
+func _silence_autoload_music() -> void:
+	var music := get_node_or_null("/root/Music")
+	if music != null and music is AudioStreamPlayer:
+		music.stop()
+		music.autoplay = false
+
+
+func _silence_audio_recursive(node: Node) -> void:
+	if node is AudioStreamPlayer:
+		node.stop()
+		node.autoplay = false
+		node.volume_db = -80.0
+	for c in node.get_children():
+		_silence_audio_recursive(c)
+
+
+func _create_agent(agent_id: int) -> Dictionary:
+	var sv := SubViewport.new()
+	sv.name = "AgentVP_%d" % agent_id
+	sv.world_2d = World2D.new()
+	sv.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	sv.size = Vector2i(1, 1)
+	sv.disable_3d = true
+	add_child(sv)
+
+	var level := _level_scene.instantiate()
+	sv.add_child(level)
+
+	# Synchronously instantiate all SpecialTiles before Frame 0
+	var special_tiles: TileMapLayer = level.get_node("SpecialTiles")
+	special_tiles.update_internals()
+
+	# Silence Wind and any SFX
+	var wind := level.get_node_or_null("Wind")
+	if wind != null and wind is AudioStreamPlayer:
+		wind.stop()
+		wind.autoplay = false
+
+	# Keep player directly from level.tscn for initial spawn parity
+	var player := level.get_node("Player")
+	player.tas_use_virtual_input = true
+	player.tas_mask = 0
+	player.tas_prev_mask = 0
+	_silence_audio_recursive(player)
+
+	var game_end := level.get_node("GameEnd")
+
+	# Index ALL special tiles deterministically by (cx, cy, type_code)
+	# Matching Python level_inspector.py sorting: (round(x/8 - 0.5), round(y/8 - 0.5), scene_id)
+	var all_special := []
+	for child in special_tiles.get_children():
+		var pos: Vector2 = child.position
+		var cx := int(floor(pos.x / 8.0))
+		var cy := int(floor(pos.y / 8.0))
+		var scene_id := _detect_tile_type(child)
+		if scene_id == 0:
+			continue
+		var anim_player: AnimationPlayer = child.get_node_or_null("AnimationPlayer")
+		var static_body: StaticBody2D = child.get_node_or_null("StaticBody2D")
+		var def_layer := static_body.collision_layer if static_body != null else 0
+		var def_mask := (child as Area2D).collision_mask if child is Area2D else 0
+		all_special.append({
+			"node": child,
+			"scene_id": scene_id,
+			"cx": cx,
+			"cy": cy,
+			"anim": anim_player,
+			"static_body": static_body,
+			"def_layer": def_layer,
+			"def_mask": def_mask,
+			"anim_name": "freeze" if scene_id == 2 else ("poof" if scene_id == 5 else ("bjoing" if scene_id == 6 else "")),
+		})
+
+	all_special.sort_custom(func(a, b):
+		if a["cx"] != b["cx"]:
+			return a["cx"] < b["cx"]
+		if a["cy"] != b["cy"]:
+			return a["cy"] < b["cy"]
+		return a["scene_id"] < b["scene_id"]
+	)
+
+	var mutable_indices: Array = []
+	for idx in range(all_special.size()):
+		var t: Dictionary = all_special[idx]
+		if t["anim"] != null:
+			mutable_indices.append(idx)
+		_silence_audio_recursive(t["node"])
+
+	return {
+		"id": agent_id,
+		"sv": sv,
+		"level": level,
+		"player": player,
+		"game_end": game_end,
+		"special": all_special,
+		"mutable_indices": mutable_indices,
+		"frame": 0,
+		"completed": false,
+		"just_completed": false,
+		"freeze_count": 0,
+		"was_frozen": false,
+		"peak_speed": 0.0,
+		"step_done": false,
+	}
+
+
+func _detect_tile_type(node: Node) -> int:
+	var s: Variant = node.get_script()
+	if s == null:
+		return 0
+	var p: String = s.resource_path
+	if p.ends_with("water_block.gd"):
+		return 2
+	elif p.ends_with("fireplace.gd"):
+		return 3
+	elif p.ends_with("freezer_block.gd"):
+		return 4
+	elif p.ends_with("cloud_block.gd"):
+		return 5
+	elif p.ends_with("spring.gd"):
+		return 6
+	return 0
+
+
+func _connect_ipc() -> void:
+	_peer = StreamPeerTCP.new()
+	var err := _peer.connect_to_host("127.0.0.1", _port)
+	if err != OK:
+		push_error("Failed to initiate TCP connect to 127.0.0.1:%d (err=%d)" % [_port, err])
+		get_tree().quit(1)
+		return
+	var tries := 0
+	while tries < 5000:
+		_peer.poll()
+		var st := _peer.get_status()
+		if st == StreamPeerTCP.STATUS_CONNECTED:
+			_peer.set_no_delay(true)
+			return
+		elif st == StreamPeerTCP.STATUS_ERROR:
+			push_error("TCP connect error to 127.0.0.1:%d" % _port)
+			get_tree().quit(1)
+			return
+		OS.delay_usec(1000)
+		tries += 1
+	push_error("TCP connect timeout to 127.0.0.1:%d" % _port)
+	get_tree().quit(1)
+
+
+func _read_exact(n: int) -> PackedByteArray:
+	var out := PackedByteArray()
+	if n == 0:
+		return out
+	out.resize(n)
+	var offset := 0
+	while offset < n:
+		_peer.poll()
+		var st := _peer.get_status()
+		if st != StreamPeerTCP.STATUS_CONNECTED:
+			return PackedByteArray()
+		var avail := _peer.get_available_bytes()
+		if avail > 0:
+			var want: int = mini(avail, n - offset)
+			var res := _peer.get_data(want)
+			if res[0] != OK:
+				return PackedByteArray()
+			var chunk: PackedByteArray = res[1]
+			for j in range(chunk.size()):
+				out[offset + j] = chunk[j]
+			offset += chunk.size()
+		else:
+			OS.delay_usec(10)
+	return out
+
+
+func _write_all(buf: PackedByteArray) -> bool:
+	var err := _peer.put_data(buf)
+	return err == OK
+
+
+func _reset_agent(agent: Dictionary) -> void:
+	var level: Node = agent["level"]
+	var old_player: Node = agent["player"]
+	if old_player != null:
+		level.remove_child(old_player)
+		old_player.free()
+
+	var new_player := _player_scene.instantiate()
+	new_player.name = "Player"
+	new_player.position = SPAWN_POS
+	new_player.tas_use_virtual_input = true
+	new_player.tas_mask = 0
+	new_player.tas_prev_mask = 0
+	level.add_child(new_player)
+	_silence_audio_recursive(new_player)
+	agent["player"] = new_player
+
+	# Reset all mutable special tiles to default state
+	var all_special: Array = agent["special"]
+	for idx in agent["mutable_indices"]:
+		var t: Dictionary = all_special[idx]
+		var anim: AnimationPlayer = t["anim"]
+		if anim.is_playing() or anim.assigned_animation != "":
+			anim.stop()
+			if anim.has_animation("RESET"):
+				anim.play("RESET")
+				anim.advance(0.0)
+				anim.stop()
+		if t["static_body"] != null:
+			(t["static_body"] as StaticBody2D).collision_layer = int(t["def_layer"])
+		var area: Area2D = t["node"]
+		area.collision_mask = int(t["def_mask"])
+
+	# Reset GameEnd
+	var ge: Area2D = agent["game_end"]
+	ge.tas_completed = false
+	var ge_anim: AnimationPlayer = ge.get_node_or_null("AnimationPlayer")
+	if ge_anim != null:
+		ge_anim.stop()
+		if ge_anim.has_animation("RESET"):
+			ge_anim.play("RESET")
+			ge_anim.advance(0.0)
+			ge_anim.stop()
+
+	agent["frame"] = 0
+	agent["completed"] = false
+	agent["just_completed"] = false
+	agent["freeze_count"] = 0
+	agent["was_frozen"] = false
+	agent["peak_speed"] = 0.0
+
+
+func _build_snapshot_blob(agent: Dictionary) -> PackedByteArray:
+	var p: CharacterBody2D = agent["player"]
+	var ft: Timer = p.get_node("FreezeTimer")
+	var sp := StreamPeerBuffer.new()
+	sp.big_endian = false
+	# Player state
+	sp.put_u32(int(agent["frame"]))
+	sp.put_double(p.position.x)
+	sp.put_double(p.position.y)
+	sp.put_double(p.velocity.x)
+	sp.put_double(p.velocity.y)
+	sp.put_double(float(p.jump_buffer_timer))
+	sp.put_double(float(p.coyote_timer))
+	var flags := 0
+	if p.can_release_jump:
+		flags |= 1
+	if p.is_frozen:
+		flags |= 2
+	if p.can_move:
+		flags |= 4
+	if p.tas_in_fireplace:
+		flags |= 8
+	if ft.is_stopped():
+		flags |= 16
+	if bool(agent["completed"]):
+		flags |= 32
+	if bool(agent["was_frozen"]):
+		flags |= 64
+	sp.put_u8(flags)
+	sp.put_8(int(p.facing_dir))
+	sp.put_8(int(p.slide_dir))
+	sp.put_u8(int(p.tas_mask))
+	sp.put_u8(int(p.tas_prev_mask))
+	sp.put_double(float(ft.time_left))
+	sp.put_u16(int(agent["freeze_count"]))
+	sp.put_double(float(agent["peak_speed"]))
+
+	# Sparse active mutable special tiles
+	var active_entries := []
+	var all_special: Array = agent["special"]
+	for idx in agent["mutable_indices"]:
+		var t: Dictionary = all_special[idx]
+		var anim: AnimationPlayer = t["anim"]
+		if anim.is_playing():
+			active_entries.append([idx, float(anim.current_animation_position)])
+	sp.put_u16(active_entries.size())
+	for e in active_entries:
+		sp.put_u16(int(e[0]))
+		sp.put_float(float(e[1]))
+
+	return sp.data_array
+
+
+func _restore_snapshot_blob(agent: Dictionary, blob: PackedByteArray) -> bool:
+	_reset_agent(agent)
+	var sp := StreamPeerBuffer.new()
+	sp.big_endian = false
+	sp.data_array = blob
+
+	agent["frame"] = sp.get_u32()
+	var px := sp.get_double()
+	var py := sp.get_double()
+	var vx := sp.get_double()
+	var vy := sp.get_double()
+	var jbt := sp.get_double()
+	var ct := sp.get_double()
+	var flags := sp.get_u8()
+	var facing := sp.get_8()
+	var slide := sp.get_8()
+	var tmask := sp.get_u8()
+	var tpmask := sp.get_u8()
+	var ft_left := sp.get_double()
+	var fcount := sp.get_u16()
+	var pspeed := sp.get_double()
+
+	var p: CharacterBody2D = agent["player"]
+	p.position = Vector2(px, py)
+	p.velocity = Vector2(vx, vy)
+	p.jump_buffer_timer = jbt
+	p.coyote_timer = ct
+	p.can_release_jump = (flags & 1) != 0
+	p.is_frozen = (flags & 2) != 0
+	p.can_move = (flags & 4) != 0
+	p.tas_in_fireplace = (flags & 8) != 0
+	var ft_stopped := (flags & 16) != 0
+	agent["completed"] = (flags & 32) != 0
+	agent["was_frozen"] = (flags & 64) != 0
+	p.facing_dir = facing
+	p.slide_dir = slide
+	p.tas_mask = tmask
+	p.tas_prev_mask = tpmask
+	agent["freeze_count"] = fcount
+	agent["peak_speed"] = pspeed
+
+	var ft: Timer = p.get_node("FreezeTimer")
+	if ft_stopped:
+		ft.stop()
+	else:
+		ft.start(max(0.001, ft_left))
+
+	var sprite: AnimatedSprite2D = p.get_node_or_null("AnimatedSprite2D")
+	if sprite != null:
+		sprite.flip_h = facing < 0
+
+	var ge: Area2D = agent["game_end"]
+	ge.tas_completed = bool(agent["completed"])
+
+	var n_active := sp.get_u16()
+	var all_special: Array = agent["special"]
+	for _k in range(n_active):
+		var idx := sp.get_u16()
+		var anim_pos := sp.get_float()
+		if idx < all_special.size():
+			var t: Dictionary = all_special[idx]
+			var anim: AnimationPlayer = t["anim"]
+			var aname: String = t["anim_name"]
+			if anim != null and aname != "":
+				anim.play(aname)
+				anim.seek(anim_pos, true)
+
+	return true
+
+
+func _pack_step_reply() -> PackedByteArray:
+	var sp := StreamPeerBuffer.new()
+	sp.big_endian = false
+	sp.put_u16(_agents.size())
+	for agent in _agents:
+		var p: CharacterBody2D = agent["player"]
+		var ft: Timer = p.get_node("FreezeTimer")
+		sp.put_u32(int(agent["frame"]))
+		sp.put_float(p.position.x)
+		sp.put_float(p.position.y)
+		sp.put_float(p.velocity.x)
+		sp.put_float(p.velocity.y)
+		var flags := 0
+		if p.is_on_floor():
+			flags |= 1
+		if p.is_on_wall():
+			flags |= 2
+		if p.is_frozen:
+			flags |= 4
+		if p.can_release_jump:
+			flags |= 8
+		if p.tas_in_fireplace:
+			flags |= 16
+		if ft.is_stopped():
+			flags |= 32
+		if bool(agent["completed"]):
+			flags |= 64
+		if bool(agent["just_completed"]):
+			flags |= 128
+		sp.put_u8(flags)
+		sp.put_8(int(p.facing_dir))
+		sp.put_8(int(p.slide_dir))
+		sp.put_float(0.0 if ft.is_stopped() else float(ft.time_left))
+		sp.put_float(float(p.coyote_timer))
+		sp.put_float(float(p.jump_buffer_timer))
+		sp.put_u16(int(agent["freeze_count"]))
+		sp.put_float(float(agent["peak_speed"]))
+
+		# Sparse active mutable special tiles (id, normalized_progress)
+		var active_entries := []
+		var all_special: Array = agent["special"]
+		for idx in agent["mutable_indices"]:
+			var t: Dictionary = all_special[idx]
+			var anim: AnimationPlayer = t["anim"]
+			if anim.is_playing():
+				var dur: float = maxf(0.001, anim.current_animation_length)
+				active_entries.append([idx, float(anim.current_animation_position / dur)])
+		sp.put_u16(active_entries.size())
+		for e in active_entries:
+			sp.put_u16(int(e[0]))
+			sp.put_float(float(e[1]))
+
+	var data := sp.data_array
+	var hdr := PackedByteArray()
+	hdr.resize(4)
+	hdr.encode_u32(0, data.size())
+	hdr.append_array(data)
+	return hdr
+
+
+func _ipc_loop() -> void:
+	while true:
+		var hdr := _read_exact(5)
+		if hdr.size() < 5:
+			get_tree().quit(0)
+			return
+		var cmd := hdr[0]
+		var plen := hdr.decode_u32(1)
+		var payload := _read_exact(plen)
+		if payload.size() < plen:
+			get_tree().quit(0)
+			return
+
+		if cmd == CMD_HELLO:
+			var sp := StreamPeerBuffer.new()
+			sp.big_endian = false
+			sp.put_u16(_agents.size())
+			sp.put_u16(_agents[0]["mutable_indices"].size() if _agents.size() > 0 else 0)
+			_write_all(sp.data_array)
+
+		elif cmd == CMD_RESET:
+			var sp := StreamPeerBuffer.new()
+			sp.big_endian = false
+			sp.data_array = payload
+			var cnt := sp.get_u16()
+			for _k in range(cnt):
+				var aid := sp.get_u16()
+				if aid < _agents.size():
+					_reset_agent(_agents[aid])
+			var reply := _pack_step_reply()
+			_write_all(reply)
+
+		elif cmd == CMD_SNAPSHOT:
+			var aid := payload.decode_u16(0)
+			var blob := _build_snapshot_blob(_agents[aid])
+			var out := PackedByteArray()
+			out.resize(4)
+			out.encode_u32(0, blob.size())
+			out.append_array(blob)
+			_write_all(out)
+
+		elif cmd == CMD_RESTORE:
+			var aid := payload.decode_u16(0)
+			var blob := payload.slice(2)
+			var ok := _restore_snapshot_blob(_agents[aid], blob)
+			var ack := PackedByteArray([1 if ok else 0])
+			_write_all(ack)
+
+		elif cmd == CMD_STEP:
+			var repeat: int = maxi(1, int(payload[0]))
+			_repeat_rem = repeat
+			_active_actions = payload.slice(1)
+			for i in range(_agents.size()):
+				var agent: Dictionary = _agents[i]
+				var p: CharacterBody2D = agent["player"]
+				if bool(agent["completed"]):
+					p.tas_mask = 0
+				else:
+					p.tas_mask = int(_active_actions[i]) if i < _active_actions.size() else 0
+				agent["just_completed"] = false
+			_in_step_reply_pending = true
+			return
+
+		elif cmd == CMD_CLOSE:
+			get_tree().quit(0)
+			return
+
+
+func _process(_delta: float) -> void:
+	if not _in_step_reply_pending:
+		return
+
+	var any_early_done := false
+	for agent in _agents:
+		var p: CharacterBody2D = agent["player"]
+		var ge: Area2D = agent["game_end"]
+		var cur_frozen := bool(p.is_frozen)
+		if cur_frozen and not bool(agent["was_frozen"]):
+			agent["freeze_count"] = int(agent["freeze_count"]) + 1
+		agent["was_frozen"] = cur_frozen
+
+		var spd := p.velocity.length()
+		if spd > float(agent["peak_speed"]):
+			agent["peak_speed"] = spd
+
+		if bool(ge.tas_completed) and not bool(agent["completed"]):
+			agent["completed"] = true
+			agent["just_completed"] = true
+			any_early_done = true
+
+		# Advance frame counter & update prev_mask after physics+process tick finishes
+		agent["frame"] = int(agent["frame"]) + 1
+		p.tas_prev_mask = p.tas_mask
+
+	_repeat_rem -= 1
+	if _repeat_rem > 0 and not any_early_done:
+		# Keep same action held for remaining repeat ticks
+		return
+
+	_in_step_reply_pending = false
+	var reply := _pack_step_reply()
+	_write_all(reply)
+	_ipc_loop()
