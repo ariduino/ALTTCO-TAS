@@ -74,11 +74,11 @@
     flex-shrink: 0;
   }
   .pill strong { color: var(--text); font-weight: 600; }
-  .pill-job { width: 196px; justify-content: center; }
-  .pill-cpu { width: 142px; justify-content: space-between; }
-  .pill-ram { width: 138px; justify-content: space-between; }
-  .pill-fps { width: 98px; justify-content: space-between; }
-  .pill-ro { width: 148px; justify-content: center; }
+  .pill-job { min-width: 196px; justify-content: center; }
+  .pill-cpu { min-width: 142px; justify-content: space-between; }
+  .pill-ram { min-width: 138px; justify-content: space-between; }
+  .pill-fps { min-width: 98px; justify-content: space-between; }
+  .pill-ro { min-width: 148px; justify-content: center; }
   .pill.running { border-color: var(--accent); color: var(--accent); background: rgba(56,189,248,0.12); }
   .pill.stopping { border-color: var(--warn); color: var(--warn); background: rgba(251,191,36,0.12); }
   .pill.good { border-color: rgba(52,211,153,0.45); color: var(--good); }
@@ -97,7 +97,8 @@
     font-size: 11px;
     color: var(--text);
     white-space: nowrap;
-    width: 320px;
+    min-width: 320px;
+    max-width: 420px;
     flex-shrink: 0;
     font-variant-numeric: tabular-nums;
   }
