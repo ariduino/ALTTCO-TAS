@@ -263,3 +263,57 @@ def test_dashboard_v2_endpoints_and_managed_stop():
     # Verify ALTTCO/ remains strictly read-only
     ok, diff = verify_alttco_untouched()
     assert ok, f"ALTTCO/ modified: {diff}"
+
+
+def test_env_action_alignment_and_resume_persistence():
+    """Verify exact delta_frames action logging (incl. winning frame),
+    fresh state on Go-Explore restore, and checkpoint resume persistence.
+    """
+    import torch
+    from alttco.env import GodotVecEnv
+    from alttco.models import RunningMeanStd
+
+    with GodotVecEnv(num_workers=1, agents_per_worker=4, max_episode_frames=60, frontier_prob=1.0, action_repeat=2) as env:
+        env.reset_all()
+        for _ in range(10):
+            acts = np.array([2, 6, 1, 0], dtype=np.uint8)
+            obs, _rew, _done, _fin = env.step(acts)
+            assert obs.shape == (4, 66)
+            assert np.all(np.isfinite(obs))
+            for i in range(4):
+                assert len(env.ep_actions[i]) == int(env.ep_frames[i])
+
+        # Verify archive stores compact state dict & exports/imports cleanly
+        assert len(env.archive.cells) > 0
+        any_cell = next(iter(env.archive.cells.values()))
+        assert "x" in any_cell.state and "y" in any_cell.state
+
+        saved = env.export_resume_state()
+        assert len(saved["archive"]) == len(env.archive.cells)
+        assert len(saved["visit_counts"]) > 0
+
+        # Clear and restore
+        n_arch = len(env.archive.cells)
+        n_vc = len(env.visit_counts)
+        env.archive.cells.clear()
+        env.visit_counts.clear()
+        env.load_resume_state(saved)
+        assert len(env.archive.cells) == n_arch
+        assert len(env.visit_counts) == n_vc
+
+        # Verify RunningMeanStd round-trip
+        rms = RunningMeanStd()
+        rms.update(np.array([1.0, 2.0, 3.0, 4.0]))
+        rms2 = RunningMeanStd()
+        rms2.load_state_dict(rms.state_dict())
+        assert math.isclose(float(rms.std()), float(rms2.std()), rel_tol=1e-9)
+        assert math.isclose(float(rms.mean), float(rms2.mean), rel_tol=1e-9)
+
+        # Verify latest checkpoint saved by trainer contains rnd_rms + env_state
+        ckpt_path = CHECKPOINTS_DIR / "latest.pt"
+        if ckpt_path.exists():
+            ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            assert "rnd_rms" in ckpt
+            assert "env_state" in ckpt
+            assert "archive" in ckpt["env_state"]
+

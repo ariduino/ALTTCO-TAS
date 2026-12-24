@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import concurrent.futures
 import math
+import os
 import random
 import signal
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -194,6 +196,17 @@ def _is_better(cand: dict[str, Any], best: dict[str, Any]) -> bool:
     return False
 
 
+def _start_caffeinate() -> subprocess.Popen | None:
+    try:
+        return subprocess.Popen(
+            ["caffeinate", "-i", "-w", str(os.getpid())],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        return None
+
+
 def polish_replay(
     replay_path: Path | None = None,
     generations: int = 20,
@@ -204,6 +217,7 @@ def polish_replay(
     preset: str = DEFAULT_PRESET,
     cores: int | None = None,
     agents_per_worker: int = 4,
+    no_caffeinate: bool = False,
     seed: int = 123,
 ) -> dict[str, Any]:
     """Run Stage 2 1-frame Evolutionary TAS Polisher with multi-condition stop rules."""
@@ -252,6 +266,7 @@ def polish_replay(
         console.print("\n[yellow]Stop requested (finishing current generation and keeping saved PBs)...[/]")
 
     prev_handler = signal.signal(signal.SIGINT, _handle_sigint)
+    caff_proc = None if no_caffeinate else _start_caffeinate()
 
     t0 = time.perf_counter()
     best_actions = list(base_actions)
@@ -370,6 +385,12 @@ def polish_replay(
                     w.close()
     finally:
         signal.signal(signal.SIGINT, prev_handler)
+        if caff_proc is not None:
+            try:
+                caff_proc.terminate()
+                caff_proc.wait(timeout=2.0)
+            except Exception:
+                pass
 
     if stop_reason is None and stop_requested:
         stop_reason = "manual_stop"

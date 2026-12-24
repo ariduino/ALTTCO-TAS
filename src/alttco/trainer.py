@@ -173,6 +173,8 @@ def train_stage1(
     last_best_ep: dict[str, Any] | None = None
     cur_action_repeat = max(1, action_repeat)
 
+    resume_env_state: dict[str, Any] | None = None
+
     # Resume from checkpoint
     if resume:
         ckpt_path = (CHECKPOINTS_DIR / "latest.pt") if resume == "latest" else Path(resume)
@@ -184,6 +186,9 @@ def train_stage1(
         rnd.load_state_dict(ckpt["rnd"])
         opt_ppo.load_state_dict(ckpt["opt_ppo"])
         opt_rnd.load_state_dict(ckpt["opt_rnd"])
+        if ckpt.get("rnd_rms"):
+            rnd_rms.load_state_dict(ckpt["rnd_rms"])
+        resume_env_state = ckpt.get("env_state")
         start_step = int(ckpt.get("global_step", 0))
         iteration = int(ckpt.get("iteration", 0))
         best_progress = max(best_progress, float(ckpt.get("best_progress", 0.0)))
@@ -191,7 +196,11 @@ def train_stage1(
             bcf = int(ckpt["best_completion_frames"])
             best_completion_frames = bcf if best_completion_frames is None else min(best_completion_frames, bcf)
         cur_action_repeat = int(ckpt.get("action_repeat", cur_action_repeat))
-        console.print(f"[yellow]Resumed from {ckpt_path} at step {start_step:,}, iter {iteration}[/]")
+        arch_n = len(resume_env_state.get("archive", [])) if isinstance(resume_env_state, dict) else 0
+        console.print(
+            f"[yellow]Resumed from {ckpt_path} at step {start_step:,}, iter {iteration}"
+            + (f" (restoring {arch_n} Go-Explore cells)[/]" if arch_n else "[/]")
+        )
 
     stop_requested = False
     stop_reason: str | None = None
@@ -222,27 +231,28 @@ def train_stage1(
 
     t_train_start = time.perf_counter()
 
-    def _save_ckpt(path: Path) -> None:
+    def _save_ckpt(path: Path, env_ref: GodotVecEnv | None = None) -> None:
         tmp = path.with_suffix(".pt.tmp")
-        torch.save(
-            {
-                "model": model_train.state_dict(),
-                "rnd": rnd.state_dict(),
-                "opt_ppo": opt_ppo.state_dict(),
-                "opt_rnd": opt_rnd.state_dict(),
-                "global_step": global_step,
-                "iteration": iteration,
-                "best_progress": best_progress,
-                "best_completion_frames": best_completion_frames,
-                "action_repeat": cur_action_repeat,
-                "preset": preset,
-                "workers": n_workers,
-                "agents_per_worker": apw,
-                "session_elapsed_s": round(time.perf_counter() - t_train_start, 2),
-                "saved_at": time.time(),
-            },
-            tmp,
-        )
+        payload: dict[str, Any] = {
+            "model": model_train.state_dict(),
+            "rnd": rnd.state_dict(),
+            "rnd_rms": rnd_rms.state_dict(),
+            "opt_ppo": opt_ppo.state_dict(),
+            "opt_rnd": opt_rnd.state_dict(),
+            "global_step": global_step,
+            "iteration": iteration,
+            "best_progress": best_progress,
+            "best_completion_frames": best_completion_frames,
+            "action_repeat": cur_action_repeat,
+            "preset": preset,
+            "workers": n_workers,
+            "agents_per_worker": apw,
+            "session_elapsed_s": round(time.perf_counter() - t_train_start, 2),
+            "saved_at": time.time(),
+        }
+        if env_ref is not None:
+            payload["env_state"] = env_ref.export_resume_state()
+        torch.save(payload, tmp)
         tmp.replace(path)
 
     completions_total = 0
@@ -288,6 +298,8 @@ def train_stage1(
             seed=seed,
             level_map=level_map,
         ) as env:
+            if resume_env_state is not None:
+                env.load_resume_state(resume_env_state)
             obs = env.reset_all()
             n_envs = env.num_envs
 
@@ -462,10 +474,11 @@ def train_stage1(
                     if train_dev.type == "mps":
                         torch.mps.empty_cache()
 
-                # Save checkpoint & prune old ones
-                _save_ckpt(CHECKPOINTS_DIR / "latest.pt")
+                # Save checkpoint periodically (every 5 iters + first session iter) & prune old snapshots
+                if session_iters == 0 or iteration % 5 == 0:
+                    _save_ckpt(CHECKPOINTS_DIR / "latest.pt", env)
                 if iteration % 5 == 0:
-                    _save_ckpt(CHECKPOINTS_DIR / f"ckpt_it{iteration:04d}.pt")
+                    _save_ckpt(CHECKPOINTS_DIR / f"ckpt_it{iteration:04d}.pt", env)
                     _prune_checkpoints(CHECKPOINTS_DIR, keep_recent=3)
 
                 # Track improvement for patience condition
@@ -561,7 +574,7 @@ def train_stage1(
                     force_save=True,
                     max_verify_frames=episode_max_frames,
                 )
-            _save_ckpt(CHECKPOINTS_DIR / "latest.pt")
+            _save_ckpt(CHECKPOINTS_DIR / "latest.pt", env)
     finally:
         curate_exec.shutdown(wait=True)
         signal.signal(signal.SIGINT, prev_handler)

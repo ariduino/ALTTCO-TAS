@@ -5,7 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -13,6 +13,33 @@ import numpy as np
 from .config import PHYSICS_HZ
 from .ipc import GodotWorker
 from .level_inspector import LevelMap
+
+
+_STATE_KEEP_KEYS = (
+    "x",
+    "y",
+    "vx",
+    "vy",
+    "on_floor",
+    "on_wall",
+    "is_frozen",
+    "can_release_jump",
+    "in_fireplace",
+    "facing_dir",
+    "slide_dir",
+    "freeze_time_left",
+    "coyote_timer",
+    "jump_buffer_timer",
+    "frame",
+    "active_tiles",
+)
+
+
+def _compact_state(st: dict[str, Any]) -> dict[str, Any]:
+    out = {k: st[k] for k in _STATE_KEEP_KEYS if k in st}
+    if "active_tiles" in out and isinstance(out["active_tiles"], dict):
+        out["active_tiles"] = dict(out["active_tiles"])
+    return out
 
 
 @dataclass
@@ -24,6 +51,7 @@ class ArchiveCell:
     progress_pct: float
     visits: int = 1
     score: float = 1.0
+    state: dict[str, Any] = field(default_factory=dict)
 
 
 class GoExploreArchive:
@@ -59,6 +87,7 @@ class GoExploreArchive:
                 existing.action_prefix = list(action_prefix)
                 existing.best_dist_px = min(existing.best_dist_px, dist_px)
                 existing.progress_pct = max(existing.progress_pct, progress_pct)
+                existing.state = _compact_state(st)
                 return True
             return False
 
@@ -72,6 +101,7 @@ class GoExploreArchive:
             progress_pct=progress_pct,
             visits=1,
             score=prio,
+            state=_compact_state(st),
         )
         if len(self.cells) > self.max_cells:
             # Drop lowest-priority / most-visited cell
@@ -90,6 +120,39 @@ class GoExploreArchive:
         chosen = self.rng.choices(items, weights=weights, k=1)[0]
         chosen.visits += 1
         return chosen
+
+    def export_state(self, max_save: int = 1024) -> list[dict[str, Any]]:
+        """Serialize top archive cells for seamless checkpoint resume."""
+        items = sorted(self.cells.values(), key=lambda c: c.score, reverse=True)[:max_save]
+        return [
+            {
+                "key": c.key,
+                "blob": c.blob,
+                "action_prefix": list(c.action_prefix),
+                "best_dist_px": float(c.best_dist_px),
+                "progress_pct": float(c.progress_pct),
+                "visits": int(c.visits),
+                "score": float(c.score),
+                "state": _compact_state(c.state) if c.state else {},
+            }
+            for c in items
+        ]
+
+    def load_state(self, items: list[dict[str, Any]]) -> None:
+        """Restore archive cells saved inside a checkpoint."""
+        self.cells.clear()
+        for d in items[: self.max_cells]:
+            key = tuple(int(v) for v in d["key"])
+            self.cells[key] = ArchiveCell(
+                key=key,  # type: ignore[arg-type]
+                blob=bytes(d["blob"]),
+                action_prefix=[int(a) for a in d["action_prefix"]],
+                best_dist_px=float(d["best_dist_px"]),
+                progress_pct=float(d["progress_pct"]),
+                visits=max(1, int(d.get("visits", 1))),
+                score=float(d.get("score", 1.0)),
+                state=dict(d.get("state") or {}),
+            )
 
 
 class GodotVecEnv:
@@ -186,9 +249,12 @@ class GodotVecEnv:
 
         for i, st in enumerate(states):
             act = int(actions[i]) & 7
-            if not st["completed"]:
-                self.ep_actions[i].extend([act] * rep)
-            self.ep_frames[i] = int(st["frame"])
+            prev_frame = int(self.ep_frames[i])
+            cur_frame = int(st["frame"])
+            delta_frames = max(0, cur_frame - prev_frame)
+            if delta_frames > 0:
+                self.ep_actions[i].extend([act] * delta_frames)
+            self.ep_frames[i] = cur_frame
 
             dpx, _, _ = self.level_map.query_dist_and_grad(st["x"], st["y"])
             prog = 100.0 if st["completed"] else self.level_map.progress_pct(dpx)
@@ -284,11 +350,18 @@ class GodotVecEnv:
                         cell = self.archive.sample()
                         if cell is not None and self.workers[wid].restore(aid, cell.blob):
                             self.ep_actions[env_i] = list(cell.action_prefix)
+                            self.ep_frames[env_i] = len(cell.action_prefix)
                             self.ep_best_dist[env_i] = cell.best_dist_px
                             self.ep_best_prog[env_i] = cell.progress_pct
                             self.ep_from_frontier[env_i] = True
                             self.ep_max_speed[env_i] = 0.0
                             self.ep_had_anomaly_hint[env_i] = False
+                            if cell.state:
+                                restored_st = _compact_state(cell.state)
+                                restored_st["frame"] = len(cell.action_prefix)
+                                restored_st["completed"] = False
+                                restored_st["just_completed"] = False
+                                states[env_i] = restored_st
                             continue
                     spawn_aids.append(aid)
 
@@ -309,6 +382,31 @@ class GodotVecEnv:
 
         obs = self.level_map.build_observations(states)
         return obs, rewards, dones, finished_episodes
+
+    def export_resume_state(self, max_archive_cells: int = 1024, max_visit_entries: int = 100_000) -> dict[str, Any]:
+        """Export Go-Explore archive + visitation counts for seamless checkpoint resume."""
+        vc = self.visit_counts
+        if len(vc) > max_visit_entries:
+            top_vc = sorted(vc.items(), key=lambda kv: kv[1], reverse=True)[:max_visit_entries]
+            vc = dict(top_vc)
+        else:
+            vc = dict(vc)
+        return {
+            "archive": self.archive.export_state(max_save=max_archive_cells),
+            "visit_counts": vc,
+            "global_best_dist": float(self.global_best_dist),
+        }
+
+    def load_resume_state(self, state: dict[str, Any] | None) -> None:
+        """Restore Go-Explore archive + visitation counts from checkpoint."""
+        if not state:
+            return
+        if state.get("archive"):
+            self.archive.load_state(state["archive"])
+        if state.get("visit_counts"):
+            self.visit_counts = {tuple(int(v) for v in k): int(c) for k, c in state["visit_counts"].items()}  # type: ignore[misc]
+        if state.get("global_best_dist") is not None:
+            self.global_best_dist = min(float(self.global_best_dist), float(state["global_best_dist"]))
 
     def trim_memory(self) -> None:
         if len(self.archive.cells) > 1024:

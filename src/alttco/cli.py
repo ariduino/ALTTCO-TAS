@@ -119,6 +119,7 @@ def cmd_polish(
     preset: str = typer.Option(DEFAULT_PRESET, help="Core preset: max|balanced|quiet"),
     cores: Optional[int] = typer.Option(None, help="Explicit CPU core override"),
     agents_per_worker: int = typer.Option(4, help="SubViewport agents per Godot worker"),
+    no_caffeinate: bool = typer.Option(False, help="Disable caffeinate -i sleep guard"),
     seed: int = typer.Option(123, help="RNG seed"),
 ) -> None:
     """Run Stage 2 1-frame Evolutionary TAS Polisher with clean 1-player verification."""
@@ -132,6 +133,7 @@ def cmd_polish(
         preset=preset,
         cores=cores,
         agents_per_worker=agents_per_worker,
+        no_caffeinate=no_caffeinate,
         seed=seed,
     )
     console.print("[bold green]Polish complete:[/]", summary)

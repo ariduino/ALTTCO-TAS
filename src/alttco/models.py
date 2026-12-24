@@ -89,6 +89,23 @@ class RunningMeanStd:
     def std(self) -> np.ndarray:
         return np.sqrt(np.maximum(self.var, 1e-6))
 
+    def state_dict(self) -> dict[str, object]:
+        return {
+            "mean": np.asarray(self.mean, dtype=np.float64).copy(),
+            "var": np.asarray(self.var, dtype=np.float64).copy(),
+            "count": float(self.count),
+        }
+
+    def load_state_dict(self, state: dict[str, object] | None) -> None:
+        if not state:
+            return
+        if "mean" in state:
+            self.mean = np.asarray(state["mean"], dtype=np.float64).copy()
+        if "var" in state:
+            self.var = np.asarray(state["var"], dtype=np.float64).copy()
+        if "count" in state:
+            self.count = float(state["count"])  # type: ignore[arg-type]
+
 
 class RNDModule(nn.Module):
     """Random Network Distillation curiosity module."""
