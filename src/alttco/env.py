@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import concurrent.futures
 import heapq
+import logging
 import math
 import random
+import sys
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -14,6 +17,10 @@ import numpy as np
 from .config import PHYSICS_HZ
 from .ipc import GodotWorker
 from .level_inspector import LevelMap
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_ARCHIVE_PREFIX_FRAMES = 36_000
 
 
 _STATE_KEEP_KEYS = (
@@ -53,6 +60,7 @@ class ArchiveCell:
     visits: int = 1
     score: float = 1.0
     state: dict[str, Any] = field(default_factory=dict)
+    verified_frame0: bool = False
 
 
 class GoExploreArchive:
@@ -67,6 +75,12 @@ class GoExploreArchive:
         self.max_cells = max_cells
         self.cells: dict[tuple[int, int, int, int], ArchiveCell] = {}
         self.rng = random.Random(seed)
+
+    @property
+    def peak_progress_pct(self) -> float:
+        if not self.cells:
+            return 0.0
+        return max(float(c.progress_pct) for c in self.cells.values())
 
     @staticmethod
     def cell_key(st: dict[str, Any]) -> tuple[int, int, int, int]:
@@ -172,6 +186,44 @@ class GoExploreArchive:
                 rescored += 1
         return rescored
 
+    def export_points(self, max_points: int = 1200) -> dict[str, Any]:
+        """Export lightweight [x, y, progress_pct, on_floor] points for live Tower Map rendering."""
+        values = [c for c in self.cells.values() if c.state and "x" in c.state and "y" in c.state]
+        if not values:
+            return {"count": 0, "peak_prog": 0.0, "peak_point": None, "points": []}
+        values.sort(key=lambda c: (c.progress_pct, c.score), reverse=True)
+        peak = values[0]
+        peak_pt = [
+            round(float(peak.state["x"]), 1),
+            round(float(peak.state["y"]), 1),
+            round(float(peak.progress_pct), 2),
+            1 if peak.state.get("on_floor") else 0,
+        ]
+        if len(values) <= max_points:
+            chosen = values
+        else:
+            lead_k = min(200, max_points)
+            lead = values[:lead_k]
+            rem = values[lead_k:]
+            need = max_points - lead_k
+            step = len(rem) / float(need)
+            chosen = lead + [rem[int(i * step)] for i in range(need)]
+        pts = [
+            [
+                round(float(c.state["x"]), 1),
+                round(float(c.state["y"]), 1),
+                round(float(c.progress_pct), 2),
+                1 if c.state.get("on_floor") else 0,
+            ]
+            for c in chosen
+        ]
+        return {
+            "count": len(self.cells),
+            "peak_prog": round(float(peak.progress_pct), 2),
+            "peak_point": peak_pt,
+            "points": pts,
+        }
+
     def export_state(self, max_save: int = 2048) -> list[dict[str, Any]]:
         """Serialize top archive cells with compact `bytes` action prefixes.
 
@@ -203,6 +255,7 @@ class GoExploreArchive:
                 "visits": int(c.visits),
                 "score": float(c.score),
                 "state": _compact_state(c.state) if c.state else {},
+                "verified_frame0": bool(c.verified_frame0),
             }
             for c in items
         ]
@@ -221,6 +274,7 @@ class GoExploreArchive:
                 visits=max(1, int(d.get("visits", 1))),
                 score=float(d.get("score", 1.0)),
                 state=dict(d.get("state") or {}),
+                verified_frame0=bool(d.get("verified_frame0", False)),
             )
 
 
@@ -236,11 +290,13 @@ class GodotVecEnv:
         action_repeat: int = 2,
         seed: int = 0,
         level_map: LevelMap | None = None,
+        max_archive_prefix_frames: int = DEFAULT_MAX_ARCHIVE_PREFIX_FRAMES,
     ) -> None:
         self.num_workers = max(1, int(num_workers))
         self.agents_per_worker = max(1, int(agents_per_worker))
         self.num_envs = self.num_workers * self.agents_per_worker
         self.max_episode_frames = max_episode_frames
+        self.max_archive_prefix_frames = max(1, int(max_archive_prefix_frames))
         self.frontier_budget_frames = min(max_episode_frames, 1800)
         self.frontier_prob = frontier_prob
         self.action_repeat = max(1, int(action_repeat))
@@ -269,6 +325,7 @@ class GodotVecEnv:
         self.ep_had_anomaly_hint: list[bool] = [False] * self.num_envs
         self.global_best_dist: float = self.level_map.spawn_dist_px
         self.respawn_count: int = 0
+        self.respawn_events: list[dict[str, Any]] = []
 
         # Reward weights
         self.w_prog = 0.05
@@ -276,6 +333,11 @@ class GodotVecEnv:
         self.w_count_novelty = 0.15
         self.completion_base = 50.0
         self.completion_speed_bonus = 500.0
+
+    @property
+    def archive_peak_prog(self) -> float:
+        """Live Go-Explore frontier peak progress (%) across archived cells."""
+        return self.archive.peak_progress_pct
 
     def _split_idx(self, env_idx: int) -> tuple[int, int]:
         return divmod(env_idx, self.agents_per_worker)
@@ -290,10 +352,34 @@ class GodotVecEnv:
         self.ep_max_speed[env_i] = 0.0
         self.ep_had_anomaly_hint[env_i] = False
 
-    def _respawn_worker(self, wid: int) -> list[dict[str, Any]]:
-        """Replace a hung/disconnected Godot worker and cleanly reset its agent slots."""
+    def _respawn_worker(self, wid: int, reason: Exception | str | None = None) -> list[dict[str, Any]]:
+        """Replace a hung/disconnected Godot worker, log diagnostics, and cleanly reset its slots."""
         self.respawn_count += 1
         old = self.workers[wid]
+        diag: dict[str, Any] = {}
+        try:
+            diag = old.diagnostics()
+        except Exception:
+            diag = {"worker_id": wid, "exit_code": None, "last_cmd": "unknown", "elapsed_s": 0.0, "stderr_tail": ""}
+        event = {
+            "ts": time.time(),
+            "respawn_num": self.respawn_count,
+            "reason": repr(reason) if isinstance(reason, Exception) else str(reason or ""),
+            **diag,
+        }
+        self.respawn_events.append(event)
+        if len(self.respawn_events) > 100:
+            self.respawn_events = self.respawn_events[-100:]
+        stderr_preview = (event.get("stderr_tail") or "").replace("\n", " | ")[:400]
+        msg = (
+            f"[GodotWorker respawn #{self.respawn_count}] wid={wid} pid={event.get('pid')} "
+            f"exit_code={event.get('exit_code')} last_cmd={event.get('last_cmd')} "
+            f"(age={event.get('last_cmd_age_s')}s) elapsed={event.get('elapsed_s')}s "
+            f"reason={event['reason']}"
+            + (f" stderr={stderr_preview}" if stderr_preview else "")
+        )
+        logger.warning(msg)
+        print(msg, file=sys.stderr, flush=True)
         try:
             old.close()
         except Exception:
@@ -309,15 +395,15 @@ class GodotVecEnv:
     def _safe_step_worker(self, wid: int, act_bytes: bytes, rep: int) -> list[dict[str, Any]]:
         try:
             return self.workers[wid].step(act_bytes, rep)
-        except (TimeoutError, ConnectionError, OSError):
-            return self._respawn_worker(wid)
+        except (TimeoutError, ConnectionError, OSError) as exc:
+            return self._respawn_worker(wid, reason=exc)
 
     def reset_all(self) -> np.ndarray:
         def _reset_one(wid: int) -> list[dict[str, Any]]:
             try:
                 return self.workers[wid].reset(None)
-            except (TimeoutError, ConnectionError, OSError):
-                return self._respawn_worker(wid)
+            except (TimeoutError, ConnectionError, OSError) as exc:
+                return self._respawn_worker(wid, reason=exc)
 
         futs = [self._executor.submit(_reset_one, wid) for wid in range(self.num_workers)]
         worker_states = [f.result() for f in futs]
@@ -410,7 +496,7 @@ class GodotVecEnv:
             if not st["completed"] and (
                 existing_cell is None or interesting or wants_floor_upgrade
             ):
-                if len(self.ep_actions[i]) <= self.max_episode_frames * 2:
+                if len(self.ep_actions[i]) <= self.max_archive_prefix_frames:
                     if len(snap_candidates) < 6 and (interesting or cnt == 1 or wants_floor_upgrade):
                         snap_candidates.append((i, st, dpx, prog, interesting))
 
@@ -452,8 +538,8 @@ class GodotVecEnv:
             try:
                 blob = self.workers[wid].snapshot(aid)
                 self.archive.maybe_add(st, blob, self.ep_actions[env_i], dpx, prog, interesting)
-            except (TimeoutError, ConnectionError, OSError):
-                r_states = self._respawn_worker(wid)
+            except (TimeoutError, ConnectionError, OSError) as exc:
+                r_states = self._respawn_worker(wid, reason=exc)
                 base = wid * self.agents_per_worker
                 for r_aid in range(self.agents_per_worker):
                     states[base + r_aid] = r_states[r_aid]
@@ -478,8 +564,8 @@ class GodotVecEnv:
                         if cell is not None:
                             try:
                                 ok = self.workers[wid].restore(aid, cell.blob)
-                            except (TimeoutError, ConnectionError, OSError):
-                                r_states = self._respawn_worker(wid)
+                            except (TimeoutError, ConnectionError, OSError) as exc:
+                                r_states = self._respawn_worker(wid, reason=exc)
                                 base = wid * self.agents_per_worker
                                 for r_aid in range(self.agents_per_worker):
                                     states[base + r_aid] = r_states[r_aid]
@@ -509,8 +595,8 @@ class GodotVecEnv:
                 if spawn_aids:
                     try:
                         r_states = self.workers[wid].reset(spawn_aids)
-                    except (TimeoutError, ConnectionError, OSError):
-                        r_states = self._respawn_worker(wid)
+                    except (TimeoutError, ConnectionError, OSError) as exc:
+                        r_states = self._respawn_worker(wid, reason=exc)
                         base = wid * self.agents_per_worker
                         for r_aid in range(self.agents_per_worker):
                             states[base + r_aid] = r_states[r_aid]

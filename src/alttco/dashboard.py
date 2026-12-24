@@ -13,19 +13,19 @@ from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
 from .config import (
-    BENCHMARK_PATH,
-    CHECKPOINTS_DIR,
     CPU_COUNT,
-    DASHBOARD_CONFIG_PATH,
     DEFAULT_MAX_RAM_GB,
     DEFAULT_PRESET,
     LEVEL_INFO_PATH,
-    METRICS_PATH,
     PRESETS,
-    RENDERS_DIR,
-    RUNS_DIR,
-    RUNS_INDEX_PATH,
-    WORK_DIR,
+    get_archive_points_path,
+    get_benchmark_path,
+    get_checkpoints_dir,
+    get_dashboard_config_path,
+    get_metrics_path,
+    get_renders_dir,
+    get_runs_dir,
+    get_runs_index_path,
 )
 from .job_manager import job_manager
 from .level_inspector import inspect_and_save
@@ -33,10 +33,11 @@ from .replay import filter_index_runs, load_index, load_replay
 from .renderer import probe_video, watch_replay
 from .sync import verify_alttco_untouched
 
-app = FastAPI(title="ALTTCO TAS Control Center", version="2.0.0")
+app = FastAPI(title="ALTTCO TAS Control Center", version="3.0.0")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _ckpt_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_archive_ckpt_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _video_probe_cache: dict[str, tuple[float, int, dict[str, Any]]] = {}
 
 
@@ -47,6 +48,7 @@ class PresetRequest(BaseModel):
 
 class AutoPolishConfig(BaseModel):
     enabled: bool = False
+    only_if_completed: bool = True
     generations: int = 20
     population: int = 24
     max_runtime_min: float | None = None
@@ -127,25 +129,27 @@ class RenderGhostsRequest(BaseModel):
 
 
 def _load_dash_cfg() -> dict[str, Any]:
-    if DASHBOARD_CONFIG_PATH.exists():
+    cfg_path = get_dashboard_config_path()
+    if cfg_path.exists():
         try:
-            return json.loads(DASHBOARD_CONFIG_PATH.read_text(encoding="utf-8"))
+            return json.loads(cfg_path.read_text(encoding="utf-8"))
         except Exception:
             pass
     return {"preset": DEFAULT_PRESET, "cores": PRESETS[DEFAULT_PRESET]}
 
 
 def _save_dash_cfg(cfg: dict[str, Any]) -> None:
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
-    DASHBOARD_CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    cfg_path = get_dashboard_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
 
 def _resolve_run_file(run_id: str) -> tuple[dict[str, Any], Path]:
-    idx = load_index(RUNS_INDEX_PATH)
+    idx = load_index(get_runs_index_path())
     match = next((r for r in idx.get("runs", []) if r.get("run_id") == run_id), None)
     if match is None:
         raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
-    rpath = RUNS_DIR / Path(match["file"]).name
+    rpath = get_runs_dir() / Path(match["file"]).name
     if not rpath.exists():
         raise HTTPException(status_code=404, detail=f"Replay file missing: {rpath.name}")
     return match, rpath
@@ -170,7 +174,7 @@ def _start_or_409(**kwargs: Any) -> dict[str, Any]:
 
 @app.get("/api/health")
 def api_health() -> dict[str, Any]:
-    return {"status": "ok", "service": "alttco-tas", "version": "2.0.0", "time": time.time()}
+    return {"status": "ok", "service": "alttco-tas", "version": "3.0.0", "time": time.time()}
 
 
 @app.get("/api/telemetry")
@@ -178,18 +182,120 @@ def api_telemetry() -> dict[str, Any]:
     return job_manager.get_telemetry()
 
 
+def _extract_archive_points_from_ckpt(ckpt_path: Path, max_points: int = 1200) -> dict[str, Any]:
+    st = ckpt_path.stat()
+    key = str(ckpt_path)
+    cached = _archive_ckpt_cache.get(key)
+    if cached and cached[0] == st.st_mtime:
+        return cached[1]
+    payload: dict[str, Any] = {
+        "count": 0,
+        "peak_prog": 0.0,
+        "peak_point": None,
+        "points": [],
+        "source": "checkpoint",
+    }
+    try:
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        env_state = ckpt.get("env_state") or {}
+        arch = env_state.get("archive") or []
+        valid = [c for c in arch if isinstance(c.get("state"), dict) and "x" in c["state"] and "y" in c["state"]]
+        if valid:
+            valid.sort(key=lambda c: (float(c.get("progress_pct", 0.0)), float(c.get("score", 0.0))), reverse=True)
+            peak = valid[0]
+            peak_pt = [
+                round(float(peak["state"]["x"]), 1),
+                round(float(peak["state"]["y"]), 1),
+                round(float(peak.get("progress_pct", 0.0)), 2),
+                1 if peak["state"].get("on_floor") else 0,
+            ]
+            if len(valid) <= max_points:
+                chosen = valid
+            else:
+                lead_k = min(200, max_points)
+                lead = valid[:lead_k]
+                rem = valid[lead_k:]
+                need = max_points - lead_k
+                step = len(rem) / float(need)
+                chosen = lead + [rem[int(i * step)] for i in range(need)]
+            pts = [
+                [
+                    round(float(c["state"]["x"]), 1),
+                    round(float(c["state"]["y"]), 1),
+                    round(float(c.get("progress_pct", 0.0)), 2),
+                    1 if c["state"].get("on_floor") else 0,
+                ]
+                for c in chosen
+            ]
+            payload = {
+                "count": len(arch),
+                "peak_prog": round(float(peak.get("progress_pct", 0.0)), 2),
+                "peak_point": peak_pt,
+                "points": pts,
+                "source": "checkpoint",
+                "updated_at": st.st_mtime,
+            }
+    except Exception:
+        pass
+    _archive_ckpt_cache[key] = (st.st_mtime, payload)
+    return payload
+
+
+@app.get("/api/archive/points")
+def api_archive_points() -> dict[str, Any]:
+    """Return lightweight Go-Explore archive cell coordinates + frontier peak for the Tower Map."""
+    live_path = get_archive_points_path()
+    latest_ckpt = get_checkpoints_dir() / "latest.pt"
+    use_live = False
+    if live_path.exists():
+        if not latest_ckpt.exists():
+            use_live = True
+        else:
+            try:
+                use_live = live_path.stat().st_mtime >= latest_ckpt.stat().st_mtime - 2.0
+            except OSError:
+                use_live = False
+    if use_live:
+        try:
+            data = json.loads(live_path.read_text(encoding="utf-8"))
+            data["source"] = "live"
+            return data
+        except Exception:
+            pass
+    if latest_ckpt.exists():
+        return _extract_archive_points_from_ckpt(latest_ckpt)
+    return {"count": 0, "peak_prog": 0.0, "peak_point": None, "points": [], "source": "empty"}
+
+
 @app.get("/api/status")
 def api_status() -> dict[str, Any]:
     cfg = _load_dash_cfg()
-    bench = json.loads(BENCHMARK_PATH.read_text(encoding="utf-8")) if BENCHMARK_PATH.exists() else None
-    idx = load_index(RUNS_INDEX_PATH)
+    bench_path = get_benchmark_path()
+    bench = json.loads(bench_path.read_text(encoding="utf-8")) if bench_path.exists() else None
+    idx = load_index(get_runs_index_path())
     runs = idx.get("runs", [])
-    comps = [r for r in runs if r.get("completed")]
-    best_prog = max((float(r.get("max_progress_pct", 0.0)) for r in runs), default=0.0)
+    ai_runs = [r for r in runs if r.get("source") != "human" and "human" not in (r.get("tags") or [])]
+    comps = [r for r in ai_runs if r.get("completed")]
+    latest_m = job_manager._latest_metrics_point()
+    best_prog = max(
+        (float(r.get("max_progress_pct", 0.0)) for r in ai_runs),
+        default=0.0,
+    )
+    if latest_m:
+        best_prog = max(best_prog, float(latest_m.get("best_progress") or 0.0))
     best_frames = min(
         (int(r["completion_frames"]) for r in comps if r.get("completion_frames") is not None),
         default=None,
     )
+    frontier_peak = best_prog
+    archive_cells = 0
+    if latest_m:
+        frontier_peak = max(
+            frontier_peak,
+            float(latest_m.get("frontier_peak_prog") or latest_m.get("iter_best_prog") or 0.0),
+            float(latest_m.get("archive_peak_prog") or 0.0),
+        )
+        archive_cells = int(latest_m.get("archive_cells") or 0)
     ok_ro, diff_ro = verify_alttco_untouched()
     return {
         "cpu_count": CPU_COUNT,
@@ -199,6 +305,8 @@ def api_status() -> dict[str, Any]:
         "run_count": len(runs),
         "completion_count": len(comps),
         "best_progress_pct": round(best_prog, 2),
+        "frontier_peak_prog": round(frontier_peak, 2),
+        "archive_cells": archive_cells,
         "best_completion_frames": best_frames,
         "alttco_readonly_ok": ok_ro,
         "alttco_file_count": diff_ro.get("file_count", 0),
@@ -222,18 +330,79 @@ def api_set_preset(req: PresetRequest) -> dict[str, Any]:
     return cfg
 
 
+def _downsample_metrics(pts: list[dict[str, Any]], max_points: int) -> list[dict[str, Any]]:
+    if len(pts) <= max_points:
+        return pts
+    # Bucket evenly while keeping first, last, and local frontier peak per bucket
+    n = len(pts)
+    out: list[dict[str, Any]] = [pts[0]]
+    inner_slots = max(1, max_points - 2)
+    step = (n - 2) / float(inner_slots)
+    for i in range(inner_slots):
+        lo = 1 + int(i * step)
+        hi = max(lo + 1, min(n - 1, 1 + int((i + 1) * step)))
+        bucket = pts[lo:hi]
+        best_p = max(
+            bucket,
+            key=lambda p: float(p.get("frontier_peak_prog") or p.get("iter_best_prog") or p.get("best_progress") or 0.0),
+        )
+        out.append(best_p)
+    out.append(pts[-1])
+    return out
+
+
 @app.get("/api/metrics")
-def api_metrics(limit: int = Query(500, ge=1, le=5000)) -> dict[str, Any]:
-    if not METRICS_PATH.exists():
-        return {"points": []}
-    lines = METRICS_PATH.read_text(encoding="utf-8").splitlines()
-    pts = []
-    for line in lines[-limit:]:
+def api_metrics(
+    limit: int = Query(500, ge=1, le=5000),
+    window: str | None = Query(None, description="Optional time window: 30m|2h|session|all"),
+    max_points: int = Query(400, ge=10, le=5000),
+) -> dict[str, Any]:
+    mpath = get_metrics_path()
+    if not mpath.exists():
+        return {"points": [], "total_points": 0, "window": window or "limit"}
+    lines = mpath.read_text(encoding="utf-8").splitlines()
+    raw_lines = lines if window is not None else lines[-limit:]
+    pts: list[dict[str, Any]] = []
+    for line in raw_lines:
+        if not line.strip():
+            continue
         try:
-            pts.append(json.loads(line))
+            d = json.loads(line)
+            if "frontier_peak_prog" not in d:
+                d["frontier_peak_prog"] = round(
+                    max(
+                        float(d.get("iter_best_prog") or 0.0),
+                        float(d.get("best_progress") or 0.0),
+                    ),
+                    2,
+                )
+            pts.append(d)
         except Exception:
             pass
-    return {"points": pts}
+
+    total_pts = len(pts)
+    if window and pts:
+        w = window.lower()
+        last_ts = float(pts[-1].get("ts", 0.0))
+        if w == "30m":
+            cutoff = last_ts - 1800.0
+            pts = [p for p in pts if float(p.get("ts", 0.0)) >= cutoff]
+        elif w == "2h":
+            cutoff = last_ts - 7200.0
+            pts = [p for p in pts if float(p.get("ts", 0.0)) >= cutoff]
+        elif w == "session":
+            start_idx = 0
+            for i in range(len(pts) - 1, 0, -1):
+                cur_si = pts[i].get("session_iter")
+                prev_si = pts[i - 1].get("session_iter")
+                gap = float(pts[i].get("ts", 0.0)) - float(pts[i - 1].get("ts", 0.0))
+                if (cur_si == 1) or (cur_si is not None and prev_si is not None and cur_si < prev_si) or gap > 600.0:
+                    start_idx = i
+                    break
+            pts = pts[start_idx:]
+        pts = _downsample_metrics(pts, max_points)
+
+    return {"points": pts, "total_points": total_pts, "window": window or "limit"}
 
 
 @app.get("/api/level")
@@ -251,7 +420,7 @@ def api_runs(
     source: str | None = None,
     q: str | None = None,
 ) -> dict[str, Any]:
-    idx = load_index(RUNS_INDEX_PATH)
+    idx = load_index(get_runs_index_path())
     filtered = filter_index_runs(idx, tag=tag, completed=completed, source=source, q=q)
     all_tags = sorted({t for r in idx.get("runs", []) for t in r.get("tags", [])})
     return {"runs": filtered, "total": len(filtered), "tags": all_tags}
@@ -338,7 +507,7 @@ def api_train_start(req: TrainStartRequest) -> dict[str, Any]:
         if req.resume == "latest":
             args.extend(["--resume", "latest"])
         else:
-            ckpt_file = CHECKPOINTS_DIR / Path(req.resume).name
+            ckpt_file = get_checkpoints_dir() / Path(req.resume).name
             if not ckpt_file.exists():
                 raise HTTPException(status_code=404, detail=f"Checkpoint not found: {ckpt_file.name}")
             args.extend(["--resume", str(ckpt_file)])
@@ -346,6 +515,7 @@ def api_train_start(req: TrainStartRequest) -> dict[str, Any]:
     ap_cfg = None
     if req.auto_polish and req.auto_polish.enabled:
         ap_cfg = {
+            "only_if_completed": bool(req.auto_polish.only_if_completed),
             "generations": req.auto_polish.generations,
             "population": req.auto_polish.population,
             "max_runtime_min": req.auto_polish.max_runtime_min,
@@ -421,7 +591,7 @@ def api_record_human_start() -> dict[str, Any]:
 def api_render_single(req: RenderSingleRequest) -> dict[str, Any]:
     _, rpath = _resolve_run_file(req.run_id)
     out_name = _safe_mp4_name(req.output_name, req.run_id)
-    out_path = RENDERS_DIR / out_name
+    out_path = get_renders_dir() / out_name
     args = [
         "render", "single", str(rpath),
         "-o", str(out_path),
@@ -441,7 +611,7 @@ def api_render_single(req: RenderSingleRequest) -> dict[str, Any]:
 @app.post("/api/render/montage")
 def api_render_montage(req: RenderMontageRequest) -> dict[str, Any]:
     out_name = _safe_mp4_name(req.output_name, f"montage_{int(time.time())}")
-    out_path = RENDERS_DIR / out_name
+    out_path = get_renders_dir() / out_name
     args = ["render", "montage"]
     if req.auto_progression or not req.run_ids:
         args.append("--auto-progression")
@@ -469,13 +639,13 @@ def api_render_ghosts(req: RenderGhostsRequest) -> dict[str, Any]:
         ghost_paths.append(str(gpath))
     if not ghost_paths:
         # Default to up to 10 best runs
-        idx = load_index(RUNS_INDEX_PATH)
+        idx = load_index(get_runs_index_path())
         for r in filter_index_runs(idx)[:10]:
-            p = RUNS_DIR / Path(r["file"]).name
+            p = get_runs_dir() / Path(r["file"]).name
             if p.exists():
                 ghost_paths.append(str(p))
     out_name = _safe_mp4_name(req.output_name, f"ghosts_{int(time.time())}")
-    out_path = RENDERS_DIR / out_name
+    out_path = get_renders_dir() / out_name
     args = [
         "render", "ghosts", str(lead_path), *ghost_paths,
         "-o", str(out_path),
@@ -526,10 +696,11 @@ def api_job_kill(job_id: str) -> dict[str, Any]:
 
 @app.get("/api/checkpoints")
 def api_checkpoints() -> dict[str, Any]:
-    if not CHECKPOINTS_DIR.exists():
+    ckpt_dir = get_checkpoints_dir()
+    if not ckpt_dir.exists():
         return {"checkpoints": []}
     out: list[dict[str, Any]] = []
-    for p in sorted(CHECKPOINTS_DIR.glob("*.pt"), key=lambda x: x.stat().st_mtime, reverse=True):
+    for p in sorted(ckpt_dir.glob("*.pt"), key=lambda x: x.stat().st_mtime, reverse=True):
         st = p.stat()
         key = str(p)
         cached = _ckpt_cache.get(key)
@@ -543,6 +714,7 @@ def api_checkpoints() -> dict[str, Any]:
                     "global_step": int(ckpt.get("global_step", 0)),
                     "iteration": int(ckpt.get("iteration", 0)),
                     "best_progress": round(float(ckpt.get("best_progress", 0.0)), 2),
+                    "frontier_peak_prog": round(float(ckpt.get("frontier_peak_prog", 0.0)), 2),
                     "best_completion_frames": ckpt.get("best_completion_frames"),
                     "preset": ckpt.get("preset", ""),
                     "workers": ckpt.get("workers"),
@@ -563,10 +735,11 @@ def api_checkpoints() -> dict[str, Any]:
 
 @app.get("/api/videos")
 def api_videos() -> dict[str, Any]:
-    if not RENDERS_DIR.exists():
+    renders_dir = get_renders_dir()
+    if not renders_dir.exists():
         return {"videos": []}
     out: list[dict[str, Any]] = []
-    for p in sorted(RENDERS_DIR.glob("*.mp4"), key=lambda x: x.stat().st_mtime, reverse=True):
+    for p in sorted(renders_dir.glob("*.mp4"), key=lambda x: x.stat().st_mtime, reverse=True):
         st = p.stat()
         key = str(p)
         cached = _video_probe_cache.get(key)
@@ -597,10 +770,11 @@ def api_videos() -> dict[str, Any]:
 
 
 def _safe_video_path(filename: str) -> Path:
+    renders_dir = get_renders_dir()
     if Path(filename).name != filename or ".." in filename or not filename.lower().endswith(".mp4"):
         raise HTTPException(status_code=400, detail="Invalid video filename")
-    path = (RENDERS_DIR / filename).resolve()
-    if path.parent != RENDERS_DIR.resolve() or not path.exists():
+    path = (renders_dir / filename).resolve()
+    if path.parent != renders_dir.resolve() or not path.exists():
         raise HTTPException(status_code=404, detail=f"Video not found: {filename}")
     return path
 

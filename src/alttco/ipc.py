@@ -5,7 +5,10 @@ from __future__ import annotations
 import socket
 import struct
 import subprocess
+import threading
 import time
+from collections import deque
+from pathlib import Path
 from typing import Any
 
 from .config import GAME_ML_DIR, GODOT_BIN
@@ -17,6 +20,15 @@ CMD_RESET = 2
 CMD_SNAPSHOT = 3
 CMD_RESTORE = 4
 CMD_CLOSE = 5
+
+CMD_NAMES: dict[int, str] = {
+    CMD_HELLO: "HELLO",
+    CMD_STEP: "STEP",
+    CMD_RESET: "RESET",
+    CMD_SNAPSHOT: "SNAPSHOT",
+    CMD_RESTORE: "RESTORE",
+    CMD_CLOSE: "CLOSE",
+}
 
 FLAG_ON_FLOOR = 1
 FLAG_ON_WALL = 2
@@ -120,10 +132,58 @@ class GodotWorker:
         self._log_file = None
         self.num_mutable_tiles = 0
         self._closed = False
+        self._started_at: float = time.monotonic()
+        self._last_cmd: str = "INIT"
+        self._last_cmd_at: float = self._started_at
+        self._stderr_lines: deque[str] = deque(maxlen=80)
+        self._stderr_lock = threading.Lock()
+        self._stderr_thread: threading.Thread | None = None
         self._start()
+
+    def _drain_stderr(self, pipe: Any) -> None:
+        try:
+            for raw_line in iter(pipe.readline, b""):
+                if not raw_line:
+                    break
+                text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if text:
+                    with self._stderr_lock:
+                        self._stderr_lines.append(text)
+        except Exception:
+            pass
+
+    def stderr_tail(self, max_lines: int = 20) -> str:
+        if self.log_path:
+            p = Path(self.log_path)
+            if p.exists():
+                try:
+                    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                    return "\n".join(lines[-max_lines:])
+                except Exception:
+                    return ""
+        with self._stderr_lock:
+            return "\n".join(list(self._stderr_lines)[-max_lines:])
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Return structured runtime diagnostics for respawn / hang root-causing."""
+        now = time.monotonic()
+        pid = self.proc.pid if self.proc is not None else None
+        exit_code = self.proc.poll() if self.proc is not None else None
+        return {
+            "worker_id": self.worker_id,
+            "pid": pid,
+            "exit_code": exit_code,
+            "last_cmd": self._last_cmd,
+            "last_cmd_age_s": round(now - self._last_cmd_at, 3),
+            "elapsed_s": round(now - self._started_at, 3),
+            "stderr_tail": self.stderr_tail(20),
+        }
 
     def _start(self) -> None:
         sync_game_project(force=False)
+        self._started_at = time.monotonic()
+        self._last_cmd = "CONNECT"
+        self._last_cmd_at = self._started_at
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind(("127.0.0.1", 0))
@@ -156,15 +216,18 @@ class GodotWorker:
             stderr_dest = subprocess.PIPE
 
         self.proc = subprocess.Popen(cmd, stdout=stdout_dest, stderr=stderr_dest)
+        if self.proc.stderr is not None:
+            self._stderr_thread = threading.Thread(
+                target=self._drain_stderr,
+                args=(self.proc.stderr,),
+                daemon=True,
+            )
+            self._stderr_thread.start()
         try:
             conn, _addr = srv.accept()
         except TimeoutError as exc:
-            err_msg = ""
-            if self.proc.stderr:
-                try:
-                    err_msg = self.proc.stderr.read().decode("utf-8", errors="replace")[:1000]
-                except Exception:
-                    pass
+            time.sleep(0.05)
+            err_msg = self.stderr_tail(20)[:1000]
             self.close()
             raise RuntimeError(
                 f"GodotWorker {self.worker_id} timed out waiting for IPC connect. {err_msg}"
@@ -185,6 +248,8 @@ class GodotWorker:
 
     def _send(self, cmd: int, payload: bytes) -> None:
         assert self._conn is not None
+        self._last_cmd = CMD_NAMES.get(cmd, f"CMD_{cmd}")
+        self._last_cmd_at = time.monotonic()
         hdr = struct.pack("<BI", cmd, len(payload))
         self._conn.sendall(hdr + payload)
 

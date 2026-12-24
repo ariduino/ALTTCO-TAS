@@ -12,7 +12,7 @@ import torch.nn.functional as F
 from rich.console import Console
 from rich.table import Table
 
-from .config import BENCHMARK_PATH, OBS_DIM, WORK_DIR, resolve_num_workers
+from .config import OBS_DIM, get_benchmark_path, resolve_num_workers
 from .env import GodotVecEnv
 from .models import ActorCritic
 
@@ -136,16 +136,18 @@ def run_benchmark(
         "results": results,
         "timestamp": time.time(),
     }
-    WORK_DIR.mkdir(parents=True, exist_ok=True)
-    BENCHMARK_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    bench_path = get_benchmark_path()
+    bench_path.parent.mkdir(parents=True, exist_ok=True)
+    bench_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return payload
 
 
 def load_recommended_config() -> tuple[str, int]:
     """Return (mode, agents_per_worker) from work/benchmark.json if present."""
-    if BENCHMARK_PATH.exists():
+    bench_path = get_benchmark_path()
+    if bench_path.exists():
         try:
-            d = json.loads(BENCHMARK_PATH.read_text(encoding="utf-8"))
+            d = json.loads(bench_path.read_text(encoding="utf-8"))
             return str(d.get("best_mode", "cpu")), int(d.get("best_agents_per_worker", 6))
         except Exception:
             pass

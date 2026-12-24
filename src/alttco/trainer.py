@@ -30,17 +30,20 @@ from rich.console import Console
 
 from .benchmark import load_recommended_config
 from .config import (
-    CHECKPOINTS_DIR,
     DEFAULT_MAX_RAM_GB,
     DEFAULT_PRESET,
-    METRICS_PATH,
     OBS_DIM,
+    get_archive_points_path,
+    get_checkpoints_dir,
+    get_metrics_path,
     resolve_num_workers,
 )
 from .curator import RunCurator
-from .env import GodotVecEnv
+from .env import DEFAULT_MAX_ARCHIVE_PREFIX_FRAMES, GodotVecEnv
+from .ipc import GodotWorker
 from .level_inspector import LevelMap
 from .models import ActorCritic, RNDModule, RunningMeanStd
+from .replay import _atomic_write_json
 from .sync import sync_game_project
 
 
@@ -90,6 +93,136 @@ def _prune_checkpoints(ckpt_dir: Path, keep_recent: int = 3) -> None:
             pass
 
 
+def _run_frame0_policy_eval(
+    model_state_cpu: dict[str, torch.Tensor],
+    level_map: LevelMap,
+    max_frames: int,
+    action_repeat: int,
+) -> dict[str, Any]:
+    """Run a clean deterministic Frame-0 policy evaluation in an isolated worker."""
+    model = ActorCritic(OBS_DIM)
+    model.load_state_dict(model_state_cpu)
+    model.eval()
+    rep = max(1, int(action_repeat))
+    actions = bytearray()
+    best_dist = float(level_map.spawn_dist_px)
+    best_prog = 0.0
+    next_snap_prog = 5.0
+    completed = False
+    snapshots: list[tuple[dict[str, Any], bytes, bytes, float, float]] = []
+
+    with GodotWorker(num_agents=1, worker_id=900) as w:
+        st = w.reset([0])[0]
+        cur_frame = 0
+        while cur_frame < max_frames and not completed:
+            obs = level_map.build_observations([st])
+            with torch.no_grad():
+                logits, _ = model(torch.from_numpy(obs))
+                act = int(torch.argmax(logits, dim=-1).item()) & 7
+            st = w.step(bytes([act]), repeat=rep)[0]
+            new_frame = int(st["frame"])
+            df = max(0, new_frame - cur_frame)
+            if df > 0:
+                actions.extend([act] * df)
+            cur_frame = new_frame
+
+            dpx, _, _ = level_map.query_dist_and_grad(st["x"], st["y"])
+            prog = 100.0 if st["completed"] else float(level_map.progress_pct(dpx))
+            if dpx < best_dist:
+                best_dist = float(dpx)
+            if prog > best_prog:
+                best_prog = prog
+            if st["completed"]:
+                completed = True
+                break
+            if prog >= next_snap_prog and len(snapshots) < 6:
+                try:
+                    blob = w.snapshot(0)
+                    snapshots.append((dict(st), blob, bytes(actions), float(dpx), float(prog)))
+                    next_snap_prog = prog + 5.0
+                except Exception:
+                    pass
+
+    return {
+        "actions": bytes(actions),
+        "completed": completed,
+        "frames": len(actions),
+        "max_progress_pct": round(best_prog, 2),
+        "snapshots": snapshots,
+    }
+
+
+def _run_frame0_resnap(
+    cells_info: list[tuple[tuple[int, int, int, int], bytes, float]],
+    level_map: LevelMap,
+) -> list[dict[str, Any]]:
+    """Replay top Go-Explore action prefixes from Frame 0 and capture zero-drift snapshots."""
+    results: list[dict[str, Any]] = []
+    if not cells_info:
+        return results
+    with GodotWorker(num_agents=1, worker_id=901) as w:
+        for orig_key, prefix_bytes, old_prog in cells_info:
+            if not prefix_bytes:
+                continue
+            st = w.reset([0])[0]
+            best_dist = float(level_map.spawn_dist_px)
+            best_prog = 0.0
+            peak_idx = 0
+            peak_st = dict(st)
+            peak_blob: bytes | None = None
+            completed = False
+            comp_frame: int | None = None
+
+            # Replay exact 1-frame prefix from Frame 0
+            for idx_f, act in enumerate(prefix_bytes):
+                st = w.step(bytes([int(act) & 7]), repeat=1)[0]
+                dpx, _, _ = level_map.query_dist_and_grad(st["x"], st["y"])
+                prog = 100.0 if st["completed"] else float(level_map.progress_pct(dpx))
+                if st["completed"]:
+                    completed = True
+                    comp_frame = idx_f + 1
+                    best_dist = 0.0
+                    best_prog = 100.0
+                    peak_idx = comp_frame
+                    peak_st = dict(st)
+                    break
+                if dpx < best_dist - 1e-3:
+                    best_dist = float(dpx)
+                    best_prog = float(prog)
+                    peak_idx = idx_f + 1
+                    peak_st = dict(st)
+                    if peak_prog_should_snap := (best_prog >= old_prog - 3.0 or best_prog >= 10.0):
+                        if peak_prog_should_snap:
+                            peak_blob = w.snapshot(0)
+
+            end_dpx, _, _ = level_map.query_dist_and_grad(st["x"], st["y"])
+            end_prog = 100.0 if completed else float(level_map.progress_pct(end_dpx))
+            end_blob = None if completed else w.snapshot(0)
+            if peak_blob is None and not completed:
+                peak_blob = end_blob
+                peak_idx = len(prefix_bytes)
+                peak_st = dict(st)
+            results.append(
+                {
+                    "orig_key": orig_key,
+                    "old_prog": float(old_prog),
+                    "completed": completed,
+                    "completion_frames": comp_frame,
+                    "end_st": dict(st),
+                    "end_blob": end_blob,
+                    "end_dpx": float(end_dpx),
+                    "end_prog": float(end_prog),
+                    "end_prefix": prefix_bytes[:comp_frame] if comp_frame is not None else prefix_bytes,
+                    "peak_st": peak_st,
+                    "peak_blob": peak_blob,
+                    "peak_dpx": float(best_dist),
+                    "peak_prog": float(best_prog),
+                    "peak_prefix": prefix_bytes[:peak_idx] if peak_idx > 0 else prefix_bytes,
+                }
+            )
+    return results
+
+
 def train_stage1(
     preset: str = DEFAULT_PRESET,
     cores: int | None = None,
@@ -111,11 +244,18 @@ def train_stage1(
     no_caffeinate: bool = False,
     seed: int = 42,
     curate_every_iters: int = 20,
+    eval_every_iters: int = 25,
+    resnap_every_iters: int = 50,
+    max_archive_prefix_frames: int = DEFAULT_MAX_ARCHIVE_PREFIX_FRAMES,
 ) -> dict[str, Any]:
     """Run Stage 1 PPO + RND + Go-Explore training with multi-condition stop rules."""
     console = Console()
     sync_game_project(force=False)
-    CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
+    ckpt_dir = get_checkpoints_dir()
+    metrics_path = get_metrics_path()
+    archive_pts_path = get_archive_points_path()
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
     np.random.seed(seed)
 
@@ -169,6 +309,7 @@ def train_stage1(
     start_step = 0
     iteration = 0
     best_progress = curator.best_progress_pct
+    frontier_peak_prog = best_progress
     best_completion_frames = curator.best_completion_frames
     last_best_ep: dict[str, Any] | None = None
     cur_action_repeat = max(1, action_repeat)
@@ -179,7 +320,7 @@ def train_stage1(
 
     # Resume from checkpoint
     if resume:
-        ckpt_path = (CHECKPOINTS_DIR / "latest.pt") if resume == "latest" else Path(resume)
+        ckpt_path = (ckpt_dir / "latest.pt") if resume == "latest" else Path(resume)
         if not ckpt_path.exists():
             raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
         ckpt = torch.load(ckpt_path, map_location=train_dev, weights_only=False)
@@ -196,6 +337,10 @@ def train_stage1(
         start_step = int(ckpt.get("global_step", 0))
         iteration = int(ckpt.get("iteration", 0))
         best_progress = max(best_progress, float(ckpt.get("best_progress", 0.0)))
+        frontier_peak_prog = max(
+            best_progress,
+            float(ckpt.get("frontier_peak_prog", 0.0)),
+        )
         if ckpt.get("best_completion_frames") is not None:
             bcf = int(ckpt["best_completion_frames"])
             best_completion_frames = bcf if best_completion_frames is None else min(best_completion_frames, bcf)
@@ -246,6 +391,7 @@ def train_stage1(
             "global_step": global_step,
             "iteration": iteration,
             "best_progress": best_progress,
+            "frontier_peak_prog": frontier_peak_prog,
             "best_completion_frames": best_completion_frames,
             "bfs_version": level_map.bfs_version,
             "action_repeat": cur_action_repeat,
@@ -260,10 +406,25 @@ def train_stage1(
         torch.save(payload, tmp)
         tmp.replace(path)
 
+    def _export_live_archive_points(env_ref: GodotVecEnv) -> None:
+        try:
+            pts_payload = env_ref.archive.export_points(max_points=1200)
+            pts_payload["updated_at"] = time.time()
+            pts_payload["iteration"] = iteration
+            pts_payload["frontier_peak_prog"] = round(frontier_peak_prog, 2)
+            _atomic_write_json(archive_pts_path, pts_payload)
+        except Exception:
+            pass
+
     completions_total = 0
     last_anomaly_curate_iter = -10**9
     curate_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    eval_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     pending_curation_futs: list[concurrent.futures.Future] = []
+    pending_eval_fut: concurrent.futures.Future | None = None
+    pending_resnap_fut: concurrent.futures.Future | None = None
+    frame0_eval_count = 0
+    frame0_resnap_count = 0
 
     def _reap_curation(wait_all: bool = False) -> int:
         nonlocal best_progress, best_completion_frames
@@ -294,6 +455,101 @@ def train_stage1(
         pending_curation_futs[:] = still_running
         return done_count
 
+    def _reap_eval_and_resnap(env_ref: GodotVecEnv, wait_all: bool = False) -> None:
+        nonlocal pending_eval_fut, pending_resnap_fut, frame0_eval_count, frame0_resnap_count
+        if pending_eval_fut is not None and (wait_all or pending_eval_fut.done()):
+            fut = pending_eval_fut
+            pending_eval_fut = None
+            try:
+                ev = fut.result()
+                frame0_eval_count += 1
+                for st_s, blob_s, pref_s, dpx_s, prog_s in ev.get("snapshots", []):
+                    if env_ref.archive.maybe_add(st_s, blob_s, pref_s, dpx_s, prog_s, interesting=True):
+                        c = env_ref.archive.cells.get(env_ref.archive.cell_key(st_s))
+                        if c is not None:
+                            c.verified_frame0 = True
+                if ev["actions"] and (ev["completed"] or ev["max_progress_pct"] > best_progress + 0.25):
+                    pending_curation_futs.append(
+                        curate_exec.submit(
+                            curator.evaluate_and_curate,
+                            bytes(ev["actions"]),
+                            iteration,
+                            "train",
+                            ["eval_frame0"],
+                            f"Frame-0 Eval (it {iteration})",
+                            False,
+                            True,
+                            0,
+                        )
+                    )
+            except Exception as exc:
+                console.print(f"  [yellow]Frame-0 eval skipped:[/] {exc}")
+
+        if pending_resnap_fut is not None and (wait_all or pending_resnap_fut.done()):
+            fut = pending_resnap_fut
+            pending_resnap_fut = None
+            try:
+                rlist = fut.result()
+                for rr in rlist:
+                    frame0_resnap_count += 1
+                    orig_key = rr["orig_key"]
+                    old_prog = rr["old_prog"]
+                    peak_prog = rr["peak_prog"]
+                    end_prog = rr["end_prog"]
+                    if rr["completed"]:
+                        pending_curation_futs.append(
+                            curate_exec.submit(
+                                curator.evaluate_and_curate,
+                                bytes(rr["end_prefix"]),
+                                iteration,
+                                "train",
+                                ["resnap_frame0"],
+                                f"Frame-0 Re-Snap Win (it {iteration})",
+                                True,
+                                True,
+                                0,
+                            )
+                        )
+                    elif end_prog >= old_prog - 2.5 and rr["end_blob"] is not None:
+                        cell = env_ref.archive.cells.get(orig_key)
+                        if cell is not None:
+                            cell.blob = rr["end_blob"]
+                            cell.state = dict(rr["end_st"])
+                            cell.best_dist_px = rr["end_dpx"]
+                            cell.progress_pct = end_prog
+                            cell.verified_frame0 = True
+                    elif peak_prog < old_prog - 5.0:
+                        # Stale/drifted legacy cell: remove it and add clean Frame-0 peak snapshot
+                        env_ref.archive.cells.pop(orig_key, None)
+                        if rr["peak_blob"] is not None and peak_prog > 0.0:
+                            env_ref.archive.maybe_add(
+                                rr["peak_st"],
+                                rr["peak_blob"],
+                                rr["peak_prefix"],
+                                rr["peak_dpx"],
+                                peak_prog,
+                                interesting=True,
+                            )
+                            c_new = env_ref.archive.cells.get(env_ref.archive.cell_key(rr["peak_st"]))
+                            if c_new is not None:
+                                c_new.verified_frame0 = True
+                    if not rr["completed"] and peak_prog > best_progress + 0.25 and rr["peak_prefix"]:
+                        pending_curation_futs.append(
+                            curate_exec.submit(
+                                curator.evaluate_and_curate,
+                                bytes(rr["peak_prefix"]),
+                                iteration,
+                                "train",
+                                ["resnap_frame0"],
+                                f"Frame-0 Re-Snap PB (it {iteration})",
+                                False,
+                                True,
+                                0,
+                            )
+                        )
+            except Exception as exc:
+                console.print(f"  [yellow]Frame-0 re-snap skipped:[/] {exc}")
+
     try:
         with GodotVecEnv(
             num_workers=n_workers,
@@ -303,9 +559,11 @@ def train_stage1(
             action_repeat=cur_action_repeat,
             seed=seed,
             level_map=level_map,
+            max_archive_prefix_frames=max_archive_prefix_frames,
         ) as env:
             if resume_env_state is not None:
                 n_rescored = env.load_resume_state(resume_env_state, rescore_bfs=bfs_upgraded)
+                frontier_peak_prog = max(frontier_peak_prog, env.archive_peak_prog)
                 if bfs_upgraded:
                     best_progress = max((c.progress_pct for c in env.archive.cells.values()), default=0.0)
                     session_prev_best_prog = best_progress
@@ -438,8 +696,46 @@ def train_stage1(
                     ):
                         last_best_ep = ep
 
-                # Reap any completed background curation jobs without stalling the 14 workers
+                # Reap any completed background curation / Frame-0 eval / re-snap jobs
+                _reap_eval_and_resnap(env, wait_all=False)
                 curated_count = _reap_curation(wait_all=False)
+
+                # Periodic Frame-0 re-snapping of top unverified frontier cells (async, non-blocking)
+                # eval_exec(max_workers=1) naturally serializes eval and resnap jobs without stalling workers.
+                if (
+                    resnap_every_iters > 0
+                    and (session_iters + 1) % resnap_every_iters == 0
+                    and pending_resnap_fut is None
+                    and env.archive.cells
+                ):
+                    unverified = [
+                        c for c in env.archive.cells.values()
+                        if not c.verified_frame0 and len(c.action_prefix) > 0
+                    ]
+                    unverified.sort(key=lambda c: (c.progress_pct, c.score), reverse=True)
+                    top_to_resnap = [
+                        (c.key, bytes(c.action_prefix), float(c.progress_pct))
+                        for c in unverified[:2]
+                    ]
+                    if top_to_resnap:
+                        pending_resnap_fut = eval_exec.submit(
+                            _run_frame0_resnap,
+                            top_to_resnap,
+                            level_map,
+                        )
+                if (
+                    eval_every_iters > 0
+                    and (session_iters + 1) % eval_every_iters == 0
+                    and pending_eval_fut is None
+                ):
+                    cpu_sd = {k: v.detach().cpu().clone() for k, v in model_train.state_dict().items()}
+                    pending_eval_fut = eval_exec.submit(
+                        _run_frame0_policy_eval,
+                        cpu_sd,
+                        level_map,
+                        episode_max_frames,
+                        cur_action_repeat,
+                    )
 
                 # Submit completions, new PBs, throttled anomaly hints, and periodic milestones asynchronously
                 if finished_this_iter:
@@ -499,12 +795,17 @@ def train_stage1(
                     if train_dev.type == "mps":
                         torch.mps.empty_cache()
 
+                # Update live frontier peak progress
+                arch_peak_now = env.archive_peak_prog
+                frontier_peak_prog = max(frontier_peak_prog, arch_peak_now, iter_best_prog, best_progress)
+
                 # Save checkpoint periodically (every 5 iters + first session iter) & prune old snapshots
                 if session_iters == 0 or iteration % 5 == 0:
-                    _save_ckpt(CHECKPOINTS_DIR / "latest.pt", env)
+                    _save_ckpt(ckpt_dir / "latest.pt", env)
+                    _export_live_archive_points(env)
                 if iteration % 5 == 0:
-                    _save_ckpt(CHECKPOINTS_DIR / f"ckpt_it{iteration:04d}.pt", env)
-                    _prune_checkpoints(CHECKPOINTS_DIR, keep_recent=3)
+                    _save_ckpt(ckpt_dir / f"ckpt_it{iteration:04d}.pt", env)
+                    _prune_checkpoints(ckpt_dir, keep_recent=3)
 
                 # Track improvement for patience condition
                 session_iters += 1
@@ -557,6 +858,8 @@ def train_stage1(
                     "rnd_loss": round(float(rnd_loss.item()), 5),
                     "iter_best_prog": round(iter_best_prog, 2),
                     "best_progress": round(best_progress, 2),
+                    "frontier_peak_prog": round(frontier_peak_prog, 2),
+                    "archive_peak_prog": round(arch_peak_now, 2),
                     "best_completion_frames": best_completion_frames,
                     "completions_iter": iter_completions,
                     "completions_total": completions_total,
@@ -569,14 +872,14 @@ def train_stage1(
                     "no_improve_iters": no_improve_iters,
                     "stop_reason": stop_reason,
                 }
-                with METRICS_PATH.open("a", encoding="utf-8") as mf:
+                with metrics_path.open("a", encoding="utf-8") as mf:
                     mf.write(json.dumps(metric) + "\n")
 
                 step_target = f"{step_limit:,}" if step_limit is not None else "∞"
                 console.print(
                     f"[cyan]it {iteration:03d}[/] step={global_step:,}/{step_target} "
                     f"fps={fps:,.0f} rew={metric['mean_reward']:+.3f} "
-                    f"best={best_progress:.1f}% arch={len(env.archive.cells)} "
+                    f"pb={best_progress:.1f}% peak={frontier_peak_prog:.1f}% arch={len(env.archive.cells)} "
                     f"rep={cur_action_repeat} rss={rss_gb:.1f}GB"
                     + (f" [yellow]stop={stop_reason}[/]" if stop_reason else "")
                 )
@@ -584,7 +887,8 @@ def train_stage1(
             if stop_reason is None and stop_requested:
                 stop_reason = "manual_stop"
 
-            # Drain pending async curation jobs before saving final_run so index.json stays race-free
+            # Drain pending async eval/resnap/curation jobs before saving final_run so index.json stays race-free
+            _reap_eval_and_resnap(env, wait_all=True)
             _reap_curation(wait_all=True)
 
             # Save final_run snapshot (use best finished ep or current agent 0 action history)
@@ -599,8 +903,10 @@ def train_stage1(
                     force_save=True,
                     max_verify_frames=0,
                 )
-            _save_ckpt(CHECKPOINTS_DIR / "latest.pt", env)
+            _save_ckpt(ckpt_dir / "latest.pt", env)
+            _export_live_archive_points(env)
     finally:
+        eval_exec.shutdown(wait=True)
         curate_exec.shutdown(wait=True)
         signal.signal(signal.SIGINT, prev_handler)
         if caff_proc is not None:
@@ -616,13 +922,16 @@ def train_stage1(
         "session_iterations": session_iters,
         "global_step": global_step,
         "best_progress_pct": round(best_progress, 2),
+        "frontier_peak_prog": round(frontier_peak_prog, 2),
         "best_completion_frames": best_completion_frames,
         "completions_total": completions_total,
+        "frame0_evals": frame0_eval_count,
+        "frame0_resnaps": frame0_resnap_count,
         "device": eff_mode,
         "workers": n_workers,
         "agents_per_worker": apw,
         "elapsed_s": round(elapsed, 2),
         "stopped_early": stop_requested or (stop_reason not in (None, "total_steps", "max_iterations")),
         "stop_reason": stop_reason or "completed",
-        "checkpoint": str(CHECKPOINTS_DIR / "latest.pt"),
+        "checkpoint": str(ckpt_dir / "latest.pt"),
     }

@@ -207,6 +207,7 @@ func _create_agent(agent_id: int) -> Dictionary:
 		"special": all_special,
 		"mutable_indices": mutable_indices,
 		"active_mutable": active_mutable,
+		"reconnect_body_entered": [],
 		"frame": 0,
 		"completed": false,
 		"just_completed": false,
@@ -293,7 +294,24 @@ func _write_all(buf: PackedByteArray) -> bool:
 	return err == OK
 
 
+func _flush_reconnects(agent: Dictionary) -> void:
+	var pending: Array = agent["reconnect_body_entered"]
+	if pending.is_empty():
+		return
+	for area in pending:
+		if is_instance_valid(area):
+			var cb := Callable(area, "_on_body_entered")
+			if not area.body_entered.is_connected(cb):
+				area.body_entered.connect(cb)
+	pending.clear()
+
+
 func _reset_agent(agent: Dictionary) -> void:
+	_reset_agent_at(agent, SPAWN_POS)
+
+
+func _reset_agent_at(agent: Dictionary, spawn_pos: Vector2) -> void:
+	_flush_reconnects(agent)
 	var level: Node = agent["level"]
 	var old_player: Node = agent["player"]
 	if old_player != null:
@@ -302,7 +320,7 @@ func _reset_agent(agent: Dictionary) -> void:
 
 	var new_player := _player_scene.instantiate()
 	new_player.name = "Player"
-	new_player.position = SPAWN_POS
+	new_player.position = spawn_pos
 	new_player.tas_use_virtual_input = true
 	new_player.tas_mask = 0
 	new_player.tas_prev_mask = 0
@@ -353,7 +371,7 @@ func _build_snapshot_blob(agent: Dictionary) -> PackedByteArray:
 	var ft: Timer = agent["freeze_timer"]
 	var sp := StreamPeerBuffer.new()
 	sp.big_endian = false
-	# Player state
+	# --- v2-compatible base payload ---
 	sp.put_u32(int(agent["frame"]))
 	sp.put_double(p.position.x)
 	sp.put_double(p.position.y)
@@ -406,16 +424,34 @@ func _build_snapshot_blob(agent: Dictionary) -> PackedByteArray:
 		sp.put_u16(int(e[0]))
 		sp.put_float(float(e[1]))
 
+	# --- v3 high-fidelity trailer (optional; v2 blobs omit this cleanly) ---
+	sp.put_u8(0x56) # 'V'
+	sp.put_u8(0x33) # '3'
+	var v3_flags := 0
+	if p.is_on_floor():
+		v3_flags |= 1
+	if p.is_on_wall():
+		v3_flags |= 2
+	if p.is_on_ceiling():
+		v3_flags |= 4
+	sp.put_u8(v3_flags)
+	sp.put_double(float(ft.wait_time))
+	var wn: Vector2 = p.get_wall_normal() if p.is_on_wall() else Vector2.ZERO
+	sp.put_double(wn.x)
+	sp.put_double(wn.y)
+	sp.put_u16(active_entries.size())
+	for e in active_entries:
+		sp.put_double(float(e[1]))
+
 	return sp.data_array
 
 
 func _restore_snapshot_blob(agent: Dictionary, blob: PackedByteArray) -> bool:
-	_reset_agent(agent)
 	var sp := StreamPeerBuffer.new()
 	sp.big_endian = false
 	sp.data_array = blob
 
-	agent["frame"] = sp.get_u32()
+	var snap_frame := sp.get_u32()
 	var px := sp.get_double()
 	var py := sp.get_double()
 	var vx := sp.get_double()
@@ -431,6 +467,40 @@ func _restore_snapshot_blob(agent: Dictionary, blob: PackedByteArray) -> bool:
 	var fcount := sp.get_u16()
 	var pspeed := sp.get_double()
 
+	var n_active := sp.get_u16()
+	var active_entries := []
+	for _k in range(n_active):
+		var idx := sp.get_u16()
+		var anim_pos := sp.get_float()
+		active_entries.append([idx, float(anim_pos)])
+
+	# Optional v3 trailer for exact floor/wall state & 64-bit animation positions
+	var has_v3 := false
+	var was_on_floor := false
+	var was_on_wall := false
+	var wall_nx := 0.0
+	var wall_ny := 0.0
+	if sp.get_available_bytes() >= 2:
+		var m0 := sp.get_u8()
+		var m1 := sp.get_u8()
+		if m0 == 0x56 and m1 == 0x33:
+			has_v3 = true
+			var v3_flags := sp.get_u8()
+			was_on_floor = (v3_flags & 1) != 0
+			was_on_wall = (v3_flags & 2) != 0
+			var _ft_wait := sp.get_double()
+			wall_nx = sp.get_double()
+			wall_ny = sp.get_double()
+			var n_v3 := sp.get_u16()
+			for k in range(n_v3):
+				var exact_pos := sp.get_double()
+				if k < active_entries.size():
+					active_entries[k][1] = exact_pos
+
+	# Instantiate player directly at (px, py) so it never touches spawn-area triggers (e.g. spawn Fireplace)
+	_reset_agent_at(agent, Vector2(px, py))
+
+	agent["frame"] = snap_frame
 	var p: CharacterBody2D = agent["player"]
 	p.position = Vector2(px, py)
 	p.velocity = Vector2(vx, vy)
@@ -454,7 +524,7 @@ func _restore_snapshot_blob(agent: Dictionary, blob: PackedByteArray) -> bool:
 	if ft_stopped:
 		ft.stop()
 	else:
-		ft.start(max(0.001, ft_left))
+		ft.start(maxf(1e-6, ft_left))
 
 	var sprite: AnimatedSprite2D = p.get_node_or_null("AnimatedSprite2D")
 	if sprite != null:
@@ -463,20 +533,53 @@ func _restore_snapshot_blob(agent: Dictionary, blob: PackedByteArray) -> bool:
 	var ge: Area2D = agent["game_end"]
 	ge.tas_completed = bool(agent["completed"])
 
-	var n_active := sp.get_u16()
+	# Restore active mutable special tiles (water_block, cloud_block, spring) BEFORE floor/wall probe
 	var all_special: Array = agent["special"]
 	var active_mutable: Dictionary = agent["active_mutable"]
-	for _k in range(n_active):
-		var idx := sp.get_u16()
-		var anim_pos := sp.get_float()
+	var pending_reconnect: Array = agent["reconnect_body_entered"]
+	for e in active_entries:
+		var idx: int = int(e[0])
+		var anim_pos: float = float(e[1])
 		if idx < all_special.size():
 			var t: Dictionary = all_special[idx]
 			var anim: AnimationPlayer = t["anim"]
 			var aname: String = t["anim_name"]
+			var sid: int = int(t["scene_id"])
 			if anim != null and aname != "":
 				anim.play(aname)
-				anim.seek(anim_pos, true)
+				anim.seek(anim_pos, true, false)
 				active_mutable[idx] = true
+			# Explicitly sync deterministic collision state at exact anim_pos
+			if sid == 2 and t["static_body"] != null:
+				(t["static_body"] as StaticBody2D).collision_layer = 1 if anim_pos < 4.0 else 0
+				# Prevent spurious re-trigger resetting freeze timer if frozen player spawns overlapping an already-frozen water_block
+				if p.is_frozen and anim_pos > 0.0:
+					var wb: Area2D = t["node"]
+					if absf(wb.position.x - px) < 16.0 and absf(wb.position.y - py) < 20.0:
+						var cb := Callable(wb, "_on_body_entered")
+						if wb.body_entered.is_connected(cb):
+							wb.body_entered.disconnect(cb)
+							pending_reconnect.append(wb)
+			elif sid == 5 and t["static_body"] != null:
+				(t["static_body"] as StaticBody2D).collision_layer = 0 if anim_pos < 1.5 else 1
+			elif sid == 6:
+				(t["node"] as Area2D).collision_mask = 0 if anim_pos < 1.0 else 2
+
+	# Sync CharacterBody2D transform & restore pre-tick floor/wall contact state for tick-1 parity
+	p.force_update_transform()
+	PhysicsServer2D.body_set_state(p.get_rid(), PhysicsServer2D.BODY_STATE_TRANSFORM, p.global_transform)
+	var do_floor := was_on_floor if has_v3 else (absf(vy) < 1e-3)
+	var do_wall := was_on_wall if has_v3 else false
+	if do_floor or do_wall:
+		var probe_x := (-wall_nx * 60.0) if (do_wall and absf(wall_nx) > 0.1) else 0.0
+		var probe_y := 60.0 if do_floor else 0.0
+		if probe_x != 0.0 or probe_y != 0.0:
+			p.velocity = Vector2(probe_x, probe_y)
+			p.move_and_slide()
+			p.position = Vector2(px, py)
+			p.velocity = Vector2(vx, vy)
+			p.force_update_transform()
+			PhysicsServer2D.body_set_state(p.get_rid(), PhysicsServer2D.BODY_STATE_TRANSFORM, p.global_transform)
 
 	return true
 
@@ -623,6 +726,7 @@ func _process(_delta: float) -> void:
 
 	var any_early_done := false
 	for agent in _agents:
+		_flush_reconnects(agent)
 		var p: CharacterBody2D = agent["player"]
 		var ge: Area2D = agent["game_end"]
 		var cur_frozen := bool(p.is_frozen)

@@ -12,12 +12,13 @@ from .config import (
     ANOMALY_FREEZE_MIN_FRAMES,
     ANOMALY_VELOCITY_THRESHOLD,
     PHYSICS_HZ,
-    RUNS_DIR,
-    RUNS_INDEX_PATH,
+    get_runs_dir,
+    get_runs_index_path,
 )
 from .level_inspector import LevelMap
 from .replay import (
     ReplayData,
+    index_lock,
     load_index,
     make_replay_from_actions,
     save_index,
@@ -136,12 +137,16 @@ class RunCurator:
     def __init__(
         self,
         level_map: LevelMap | None = None,
-        runs_dir: Path = RUNS_DIR,
-        index_path: Path = RUNS_INDEX_PATH,
+        runs_dir: Path | None = None,
+        index_path: Path | None = None,
     ) -> None:
         self.level_map = level_map or LevelMap()
-        self.runs_dir = runs_dir
-        self.index_path = index_path
+        self.runs_dir = Path(runs_dir) if runs_dir is not None else get_runs_dir()
+        self.index_path = (
+            Path(index_path)
+            if index_path is not None
+            else (self.runs_dir / "index.json" if runs_dir is not None else get_runs_index_path())
+        )
         self.runs_dir.mkdir(parents=True, exist_ok=True)
 
         self.best_progress_pct: float = 0.0
@@ -154,6 +159,9 @@ class RunCurator:
     def _load_existing_stats(self) -> None:
         idx = load_index(self.index_path)
         for r in idx.get("runs", []):
+            # Human runs are strictly benchmark/ghost references and never affect AI PB tracking
+            if r.get("source") == "human" or "human" in (r.get("tags") or []):
+                continue
             prog = float(r.get("max_progress_pct", 0.0))
             if prog > self.best_progress_pct:
                 self.best_progress_pct = prog
@@ -310,11 +318,12 @@ class RunCurator:
         entry = replay.index_entry(path.name)
         entry["route_sig"] = route_sig
 
-        idx = load_index(self.index_path)
-        runs = [r for r in idx.get("runs", []) if r.get("run_id") != entry["run_id"]]
-        runs.append(entry)
-        idx["runs"] = runs
-        self._enforce_caps(idx)
-        save_index(idx, self.index_path)
+        with index_lock(self.index_path):
+            idx = load_index(self.index_path)
+            runs = [r for r in idx.get("runs", []) if r.get("run_id") != entry["run_id"]]
+            runs.append(entry)
+            idx["runs"] = runs
+            self._enforce_caps(idx)
+            save_index(idx, self.index_path)
 
         return {"path": str(path), "entry": entry, "anomalies": anomalies}

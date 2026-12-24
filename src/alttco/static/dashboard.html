@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ALTTCO TAS Control Center</title>
+<title>ALTTCO TAS Control Center v3</title>
 <style>
   :root {
     --bg: #080c18;
@@ -15,6 +15,8 @@
     --muted: #8ea0c6;
     --accent: #38bdf8;
     --accent2: #818cf8;
+    --purple: #a78bfa;
+    --pink: #f472b6;
     --good: #34d399;
     --warn: #fbbf24;
     --bad: #fb7185;
@@ -30,25 +32,37 @@
     background: var(--bg);
     color: var(--text);
     font-size: 13px;
+    overflow-x: hidden;
   }
 
   /* Top Persistent Telemetry & Job Bar */
   .topbar {
     display: flex;
     align-items: center;
-    gap: 14px;
-    padding: 10px 18px;
+    gap: 10px;
+    padding: 9px 16px;
     background: var(--bg2);
     border-bottom: 1px solid var(--border);
     flex-wrap: wrap;
   }
   .brand { font-size: 15px; font-weight: 700; letter-spacing: 0.4px; white-space: nowrap; }
   .brand span { color: var(--accent); }
-  .telem-group { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .brand small {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(56,189,248,0.14);
+    color: var(--accent);
+    border: 1px solid rgba(56,189,248,0.35);
+    margin-left: 4px;
+    vertical-align: middle;
+  }
+  .telem-group { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
   .pill {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     padding: 4px 10px;
     border-radius: 999px;
     background: var(--panel);
@@ -62,16 +76,84 @@
   .pill.stopping { border-color: var(--warn); color: var(--warn); background: rgba(251,191,36,0.12); }
   .pill.good { border-color: rgba(52,211,153,0.45); color: var(--good); }
   .pill.bad { border-color: rgba(251,113,133,0.45); color: var(--bad); }
+  .pill.warn { border-color: rgba(251,191,36,0.45); color: var(--warn); }
+
+  /* Inline Stop-Goal Progress Bar (Topbar + Panels) */
+  .top-goal {
+    display: none;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(56,189,248,0.08);
+    border: 1px solid rgba(56,189,248,0.35);
+    font-size: 11px;
+    color: var(--text);
+    white-space: nowrap;
+    max-width: 360px;
+  }
+  .top-goal-bar {
+    width: 72px;
+    height: 6px;
+    border-radius: 999px;
+    background: #1a2747;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .top-goal-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, var(--accent), var(--good));
+    border-radius: 999px;
+    transition: width 0.35s ease;
+  }
+  .top-goal-txt { overflow: hidden; text-overflow: ellipsis; }
+
+  .goal-banner {
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .goal-banner.active { border-color: rgba(56,189,248,0.5); background: rgba(56,189,248,0.06); }
+  .goal-banner-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    flex-wrap: wrap;
+  }
+  .goal-track {
+    width: 100%;
+    height: 8px;
+    border-radius: 999px;
+    background: #17233f;
+    overflow: hidden;
+  }
+  .goal-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, var(--accent), var(--good));
+    border-radius: 999px;
+    transition: width 0.35s ease;
+  }
+  .goal-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+
   .spacer { flex: 1; }
+  .preset-bar { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; }
   .preset-bar button {
     background: var(--panel);
     color: var(--muted);
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 5px 10px;
-    margin-left: 4px;
     cursor: pointer;
     font-size: 11px;
+    white-space: nowrap;
   }
   .preset-bar button.active {
     background: var(--accent);
@@ -84,7 +166,7 @@
   .tabs {
     display: flex;
     gap: 4px;
-    padding: 8px 18px 0 18px;
+    padding: 7px 16px 0 16px;
     background: var(--bg2);
     border-bottom: 1px solid var(--border);
   }
@@ -110,59 +192,231 @@
   .workspace {
     flex: 1;
     overflow-y: auto;
-    padding: 14px 18px;
+    padding: 14px 16px;
+    min-width: 0;
   }
-  .tab-pane { display: none; }
+  .tab-pane { display: none; min-width: 0; }
   .tab-pane.active { display: block; }
 
   .grid-overview {
     display: grid;
-    grid-template-columns: 350px 1fr 370px;
+    grid-template-columns: minmax(0, 1.45fr) minmax(0, 0.85fr) minmax(0, 0.9fr);
     gap: 14px;
     min-height: 620px;
+    align-items: stretch;
   }
-  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-  .grid-2-wide { display: grid; grid-template-columns: 460px 1fr; gap: 14px; }
-  @media (max-width: 1180px) {
-    .grid-overview, .grid-2, .grid-2-wide { grid-template-columns: 1fr; }
+  .grid-2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+  .grid-2-wide { display: grid; grid-template-columns: minmax(0, 480px) minmax(0, 1fr); gap: 14px; }
+  @media (max-width: 1220px) {
+    .grid-overview { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .grid-overview > .card:last-child { grid-column: 1 / -1; }
+  }
+  @media (max-width: 980px) {
+    .grid-overview, .grid-2, .grid-2-wide { grid-template-columns: minmax(0, 1fr); }
+    .grid-overview > .card:last-child { grid-column: auto; }
   }
 
   .card {
     background: var(--panel);
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    padding: 14px;
+    padding: 13px;
     display: flex;
     flex-direction: column;
     gap: 10px;
+    min-width: 0;
+    overflow: hidden;
   }
   .card h2 {
     margin: 0;
-    font-size: 12px;
+    font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.7px;
     color: var(--muted);
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
-  .stats-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .stats-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .stats-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .stat-box {
     background: var(--panel2);
     border: 1px solid var(--border);
     border-radius: 8px;
-    padding: 9px 10px;
+    padding: 8px 10px;
+    min-width: 0;
   }
-  .stat-box .v { font-size: 19px; font-weight: 700; color: var(--accent); }
-  .stat-box .k { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .stat-box .v {
+    font-size: 17px;
+    font-weight: 700;
+    color: var(--accent);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .stat-box .v.warn { color: var(--warn); }
+  .stat-box .v.good { color: var(--good); }
+  .stat-box .v.purple { color: var(--purple); }
+  .stat-box .k {
+    font-size: 10px;
+    color: var(--muted);
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
-  /* Forms */
-  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .form-row { display: flex; flex-direction: column; gap: 4px; }
+  /* Compact 2x2 Crisp Inline SVG Charts */
+  .win-toggle { display: inline-flex; gap: 3px; }
+  .win-toggle button {
+    background: var(--panel2);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 3px 7px;
+    font-size: 10px;
+    font-weight: 600;
+    cursor: pointer;
+    text-transform: none;
+    letter-spacing: 0;
+  }
+  .win-toggle button.active {
+    background: var(--accent);
+    color: #041121;
+    border-color: var(--accent);
+  }
+  .charts-2x2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    min-width: 0;
+  }
+  @media (max-width: 720px) {
+    .charts-2x2 { grid-template-columns: minmax(0, 1fr); }
+  }
+  .svg-chart-card {
+    background: #070b15;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 8px 4px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    position: relative;
+  }
+  .svg-chart-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .svg-chart-legend {
+    display: flex;
+    gap: 8px;
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .svg-chart-wrap {
+    width: 100%;
+    height: 152px;
+    position: relative;
+  }
+  .svg-chart-wrap svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+    overflow: visible;
+  }
+  .chart-tooltip {
+    position: fixed;
+    pointer-events: none;
+    background: rgba(8, 12, 24, 0.95);
+    border: 1px solid var(--accent);
+    border-radius: 7px;
+    padding: 6px 9px;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--text);
+    z-index: 1200;
+    display: none;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.55);
+    white-space: nowrap;
+  }
+
+  /* Tower Map */
+  .map-wrap {
+    flex: 1;
+    min-height: 460px;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  #mapCanvas {
+    width: 100%;
+    height: 100%;
+    min-height: 460px;
+    display: block;
+    background: #070b15;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .map-legend {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    align-items: center;
+    font-size: 10px;
+    color: var(--muted);
+  }
+  .dot-swatch {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-right: 4px;
+    vertical-align: middle;
+  }
+
+  /* Forms — Strict zero-overflow rules */
+  .form-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 10px;
+    min-width: 0;
+  }
+  .form-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
   .form-row.full { grid-column: 1 / -1; }
-  label { font-size: 11px; color: var(--muted); font-weight: 500; }
+  label {
+    font-size: 11px;
+    color: var(--muted);
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   input, select {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
     background: #0a1020;
     color: var(--text);
     border: 1px solid var(--border);
@@ -170,11 +424,27 @@
     padding: 7px 9px;
     font-size: 12px;
     outline: none;
+    text-overflow: ellipsis;
+    overflow: hidden;
   }
   input:focus, select:focus { border-color: var(--accent); }
-  .check-row { display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 12px; color: var(--text); }
-  .check-row input { width: auto; }
-  details { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: var(--panel2); }
+  .check-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--text);
+    white-space: normal;
+  }
+  .check-row input { width: auto; max-width: none; flex: none; padding: 0; }
+  details {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    background: var(--panel2);
+    min-width: 0;
+  }
   details summary { cursor: pointer; font-weight: 600; color: var(--muted); font-size: 12px; }
   details[open] summary { margin-bottom: 10px; color: var(--text); }
 
@@ -189,6 +459,7 @@
     font-weight: 600;
     font-size: 12px;
     cursor: pointer;
+    white-space: nowrap;
   }
   .btn:hover:not(:disabled) { filter: brightness(1.12); }
   .btn:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -199,7 +470,7 @@
   .btn-sm { padding: 4px 9px; font-size: 11px; }
 
   /* Lists & Tables */
-  .scroll-list { overflow-y: auto; max-height: 380px; }
+  .scroll-list { overflow-y: auto; max-height: 380px; min-width: 0; }
   .run-item {
     border: 1px solid var(--border);
     border-radius: 8px;
@@ -222,16 +493,15 @@
   .badge.anom { background: rgba(251,113,133,0.18); color: var(--bad); }
   .badge.pol { background: rgba(129,140,248,0.2); color: var(--accent2); }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
-  th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; }
+  th, td { text-align: left; padding: 6px 7px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.4px; }
 
-  canvas { width: 100%; background: #070b15; border: 1px solid var(--border); border-radius: 8px; }
   .subtabs { display: flex; gap: 6px; }
   .subtabs button { padding: 5px 10px; font-size: 11px; }
   .subtabs button.active { background: var(--accent); color: #041121; border-color: var(--accent); }
 
   /* Video Gallery */
-  .video-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
+  .video-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
   .video-card {
     background: var(--panel2);
     border: 1px solid var(--border);
@@ -241,7 +511,6 @@
     flex-direction: column;
     gap: 6px;
   }
-  .video-card.active { border-color: var(--accent); }
 
   /* Multi-select run checklist */
   .pick-list {
@@ -252,7 +521,15 @@
     padding: 6px;
     background: #0a1020;
   }
-  .pick-row { display: flex; align-items: center; gap: 8px; padding: 3px 4px; font-size: 11px; border-bottom: 1px solid rgba(36,50,85,0.4); }
+  .pick-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 4px;
+    font-size: 11px;
+    border-bottom: 1px solid rgba(36,50,85,0.4);
+  }
+  .pick-row input { width: auto; flex: none; }
 
   /* Collapsible Bottom Log Drawer */
   .log-drawer {
@@ -271,6 +548,7 @@
     user-select: none;
     font-size: 12px;
   }
+  .log-header select { width: auto; max-width: 240px; padding: 2px 6px; font-size: 11px; }
   .log-body {
     display: none;
     height: 190px;
@@ -302,12 +580,17 @@
 <body>
 
 <div class="toast" id="toast"></div>
+<div class="chart-tooltip" id="chartTooltip"></div>
 
 <!-- Persistent Top Telemetry & Active Job Bar -->
 <header class="topbar">
-  <div class="brand">ALTTCO <span>TAS</span> Control Center</div>
+  <div class="brand">ALTTCO <span>TAS</span> Control Center <small>v3</small></div>
   <div class="telem-group">
     <div class="pill" id="jobPill">IDLE</div>
+    <div class="top-goal" id="topGoalWrap">
+      <div class="top-goal-bar" id="topGoalBar"><div class="top-goal-fill" id="topGoalFill"></div></div>
+      <span class="top-goal-txt" id="topGoalTxt">Until Manually Stopped</span>
+    </div>
     <button class="btn btn-warn btn-sm" id="topStopBtn" style="display:none;">Stop</button>
     <button class="btn btn-danger btn-sm" id="topKillBtn" style="display:none;">Force Kill</button>
     <div class="pill">CPU <strong id="tCpu">0.0 / 15</strong></div>
@@ -338,26 +621,75 @@
   <section class="tab-pane active" id="tab-overview">
     <div class="grid-overview">
       <div class="card">
-        <h2>Status &amp; Curves</h2>
+        <h2>
+          Telemetry &amp; Training Curves
+          <span class="win-toggle" id="chartWindowToggle">
+            <button data-win="30m">30m</button>
+            <button data-win="2h">2h</button>
+            <button data-win="session" class="active">Session</button>
+            <button data-win="all">All</button>
+          </span>
+        </h2>
         <div class="stats-grid" id="overviewStats"></div>
-        <h2>Best Progress %</h2>
-        <canvas id="chartProgress" width="320" height="165"></canvas>
-        <h2>Physics FPS &amp; Mean Reward</h2>
-        <canvas id="chartFps" width="320" height="145"></canvas>
+        <div class="charts-2x2">
+          <div class="svg-chart-card">
+            <div class="svg-chart-head">
+              <span>Progress %</span>
+              <span class="svg-chart-legend" id="legProgress"></span>
+            </div>
+            <div class="svg-chart-wrap" id="svgChartProgress"></div>
+          </div>
+          <div class="svg-chart-card">
+            <div class="svg-chart-head">
+              <span>Physics FPS</span>
+              <span class="svg-chart-legend" id="legFps"></span>
+            </div>
+            <div class="svg-chart-wrap" id="svgChartFps"></div>
+          </div>
+          <div class="svg-chart-card">
+            <div class="svg-chart-head">
+              <span>Archive Cells</span>
+              <span class="svg-chart-legend" id="legArchive"></span>
+            </div>
+            <div class="svg-chart-wrap" id="svgChartArchive"></div>
+          </div>
+          <div class="svg-chart-card">
+            <div class="svg-chart-head">
+              <span>Entropy &amp; Job RAM</span>
+              <span class="svg-chart-legend" id="legEntRam"></span>
+            </div>
+            <div class="svg-chart-wrap" id="svgChartEntRam"></div>
+          </div>
+        </div>
       </div>
 
       <div class="card">
-        <h2>Level Map &amp; Trajectory Overlay <span id="mapCaption" style="font-weight:400;text-transform:none;"></span></h2>
-        <canvas id="mapCanvas" width="540" height="600" style="flex:1;min-height:420px;"></canvas>
+        <h2>
+          Tower Map (HiDPI)
+          <span style="display:flex;align-items:center;gap:8px;text-transform:none;font-weight:400;">
+            <label class="check-row" style="font-size:10px;gap:4px;"><input id="chkArchiveDots" type="checkbox" checked /> Archive Dots</label>
+            <span id="mapCaption" style="color:var(--accent);"></span>
+          </span>
+        </h2>
+        <div class="map-wrap">
+          <canvas id="mapCanvas"></canvas>
+        </div>
+        <div class="map-legend">
+          <span><i class="dot-swatch" style="background:#facc15;"></i>Spawn</span>
+          <span><i class="dot-swatch" style="background:#34d399;"></i>Goal</span>
+          <span><i class="dot-swatch" style="background:#38bdf8;"></i>Archive</span>
+          <span><i class="dot-swatch" style="background:#fbbf24;"></i>Frontier Peak</span>
+          <span><i class="dot-swatch" style="background:#f472b6;"></i>Selected Run</span>
+        </div>
       </div>
 
       <div class="card">
         <h2>Curated Runs Browser</h2>
-        <div style="display:flex;gap:6px;">
-          <input id="searchQ" placeholder="Search run / tag..." style="flex:1;" />
+        <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,120px);gap:6px;">
+          <input id="searchQ" placeholder="Search run / tag..." />
           <select id="tagFilter"><option value="">All tags</option></select>
         </div>
-        <div class="scroll-list" id="runList" style="flex:1;max-height:290px;"></div>
+        <div class="scroll-list" id="runList" style="flex:1;max-height:330px;"></div>
         <div class="btn-row">
           <button class="btn btn-primary btn-sm" id="btnWatch" disabled>Watch</button>
           <button class="btn btn-sm" id="btnSendPolish" disabled>Send to Polish</button>
@@ -388,6 +720,16 @@
             <input id="trCores" type="number" min="1" max="15" placeholder="auto" />
           </div>
           <div class="form-row">
+            <label>Agents / Worker</label>
+            <select id="trApw">
+              <option value="">Auto (from benchmark)</option>
+              <option value="4">4 agents / worker</option>
+              <option value="6">6 agents / worker</option>
+              <option value="8">8 agents / worker</option>
+              <option value="10">10 agents / worker</option>
+            </select>
+          </div>
+          <div class="form-row">
             <label>Compute Device</label>
             <select id="trDevice">
               <option value="auto">Auto (from benchmark)</option>
@@ -396,21 +738,21 @@
               <option value="mps">Full MPS</option>
             </select>
           </div>
-          <div class="form-row">
+          <div class="form-row full">
             <label>Checkpoint / Resume</label>
             <select id="trResume"><option value="">Fresh start (from scratch)</option></select>
           </div>
         </div>
 
-        <h2 style="margin-top:6px;">Stop Conditions (first-hit wins; blank = ignore)</h2>
+        <h2 style="margin-top:4px;">Stop Conditions (first-hit wins; blank = ignore)</h2>
         <div class="form-grid">
           <div class="form-row">
             <label>Max Runtime (minutes)</label>
-            <input id="trMaxMin" type="number" step="0.5" min="0" placeholder="e.g. 30" />
+            <input id="trMaxMin" type="number" step="0.5" min="0" placeholder="e.g. 60" />
           </div>
           <div class="form-row">
             <label>Max Iterations (this session)</label>
-            <input id="trMaxIters" type="number" min="0" placeholder="e.g. 50" />
+            <input id="trMaxIters" type="number" min="0" placeholder="e.g. 500" />
           </div>
           <div class="form-row">
             <label>Max Total Steps</label>
@@ -422,7 +764,7 @@
           </div>
           <div class="form-row">
             <label>No-Improvement Patience (iters)</label>
-            <input id="trPatience" type="number" min="0" placeholder="e.g. 40" />
+            <input id="trPatience" type="number" min="0" placeholder="e.g. 200" />
           </div>
           <div class="form-row" style="justify-content:flex-end;">
             <label class="check-row"><input id="trFirstComp" type="checkbox" /> Stop on First Completion</label>
@@ -432,20 +774,20 @@
         <details>
           <summary>Advanced Hyperparameters</summary>
           <div class="form-grid">
-            <div class="form-row"><label>Agents / Worker (blank = auto)</label><input id="trApw" type="number" min="1" max="16" placeholder="auto" /></div>
             <div class="form-row"><label>Rollout Length</label><input id="trRollout" type="number" min="8" value="64" /></div>
             <div class="form-row"><label>Episode Max Frames</label><input id="trEpFrames" type="number" min="60" value="1800" /></div>
             <div class="form-row"><label>Action Repeat (unlocks 1 on win)</label><input id="trActRep" type="number" min="1" max="8" value="2" /></div>
             <div class="form-row"><label>Go-Explore Frontier Prob</label><input id="trFrontier" type="number" step="0.05" min="0" max="1" value="0.30" /></div>
             <div class="form-row"><label>Soft RAM Cap (GB)</label><input id="trRamCap" type="number" step="0.5" min="4" max="24" value="16" /></div>
             <div class="form-row"><label>RNG Seed</label><input id="trSeed" type="number" value="42" /></div>
-            <div class="form-row" style="justify-content:flex-end;"><label class="check-row"><input id="trNoCaff" type="checkbox" /> Disable caffeinate guard</label></div>
+            <div class="form-row full"><label class="check-row"><input id="trNoCaff" type="checkbox" /> Disable caffeinate guard</label></div>
           </div>
         </details>
 
         <details>
-          <summary>Auto-Polish when Training ends</summary>
-          <label class="check-row" style="margin-bottom:8px;"><input id="trAutoPol" type="checkbox" /> Automatically run Stage 2 Polish after clean exit / graceful Stop</label>
+          <summary>Auto-Polish on Natural Training Completion</summary>
+          <label class="check-row" style="margin-bottom:6px;"><input id="trAutoPol" type="checkbox" /> Automatically run Stage 2 Polish when training finishes naturally (never on manual Stop)</label>
+          <label class="check-row" style="margin-bottom:8px;color:var(--good);"><input id="trApOnlyCompleted" type="checkbox" checked /> Only if 100% completion exists (uncheck to allow polishing partial PBs)</label>
           <div class="form-grid">
             <div class="form-row"><label>Polish Generations</label><input id="trApGens" type="number" min="0" value="20" /></div>
             <div class="form-row"><label>Polish Population</label><input id="trApPop" type="number" min="2" value="24" /></div>
@@ -462,12 +804,20 @@
       </div>
 
       <div class="card">
-        <h2>Latest Training Session Metrics</h2>
+        <h2>Active Training Goal &amp; Session Metrics</h2>
+        <div class="goal-banner" id="trainGoalBanner">
+          <div class="goal-banner-head">
+            <strong id="trainGoalTitle">No active training session</strong>
+            <span class="pill" id="trainGoalPill">IDLE</span>
+          </div>
+          <div class="goal-track"><div class="goal-fill" id="trainGoalFill"></div></div>
+          <div class="goal-chips" id="trainGoalChips"></div>
+        </div>
         <div class="stats-grid" id="trainStats"></div>
         <h2>Recent Iterations</h2>
         <div class="scroll-list" style="max-height:360px;">
           <table>
-            <thead><tr><th>Iter</th><th>Steps</th><th>FPS</th><th>Best %</th><th>PB</th><th>Arch</th><th>RAM</th></tr></thead>
+            <thead><tr><th>Iter</th><th>Steps</th><th>FPS</th><th>Verified PB</th><th>Frontier</th><th>PB Time</th><th>Arch</th><th>RAM</th></tr></thead>
             <tbody id="trainIterRows"></tbody>
           </table>
         </div>
@@ -531,8 +881,16 @@
       </div>
 
       <div class="card">
-        <h2>Polished Runs</h2>
-        <div class="scroll-list" style="max-height:460px;">
+        <h2>Active Polish Goal &amp; Polished Runs</h2>
+        <div class="goal-banner" id="polishGoalBanner">
+          <div class="goal-banner-head">
+            <strong id="polishGoalTitle">No active polish session</strong>
+            <span class="pill" id="polishGoalPill">IDLE</span>
+          </div>
+          <div class="goal-track"><div class="goal-fill" id="polishGoalFill"></div></div>
+          <div class="goal-chips" id="polishGoalChips"></div>
+        </div>
+        <div class="scroll-list" style="max-height:420px;">
           <table>
             <thead><tr><th>Run ID</th><th>Gen</th><th>Progress / Time</th><th>Tags</th><th>Action</th></tr></thead>
             <tbody id="polishRunRows"></tbody>
@@ -561,7 +919,7 @@
             <div class="form-row full"><label>Replay</label><select id="rnSingleRun"></select></div>
             <div class="form-row"><label>Output Filename (.mp4)</label><input id="rnSingleName" placeholder="auto" /></div>
             <div class="form-row"><label>Extra End Frames</label><input id="rnSingleExtra" type="number" min="0" value="60" /></div>
-            <div class="form-row"><label>Max Frames (0 = full)</label><input id="rnSingleMax" type="number" min="0" value="0" /></div>
+            <div class="form-row full"><label>Max Frames (0 = full)</label><input id="rnSingleMax" type="number" min="0" value="0" /></div>
           </div>
         </div>
 
@@ -609,11 +967,11 @@
   <section class="tab-pane" id="tab-system">
     <div class="grid-2">
       <div class="card">
-        <h2>M5 Pro Auto-Benchmark</h2>
+        <h2>M5 Pro Auto-Benchmark &amp; Utilities</h2>
         <div class="btn-row">
           <button class="btn btn-primary" id="btnBenchRun">Run Benchmark (~5s)</button>
           <button class="btn" id="btnInspectRun">Inspect Level &amp; Verify ALTTCO/</button>
-          <button class="btn btn-warn" id="btnRecordHuman">Record Human Run (F9 Save)</button>
+          <button class="btn btn-warn" id="btnRecordHuman">Record Human Run (Real-Time • F9 Save)</button>
         </div>
         <table>
           <thead><tr><th>Mode</th><th>Workers</th><th>Agents/W</th><th>Total</th><th>Physics FPS</th><th>Win</th></tr></thead>
@@ -625,7 +983,7 @@
         <h2>Saved Checkpoints</h2>
         <div class="scroll-list" style="max-height:260px;">
           <table>
-            <thead><tr><th>File</th><th>Iter</th><th>Steps</th><th>Best %</th><th>Size</th></tr></thead>
+            <thead><tr><th>File</th><th>Iter</th><th>Steps</th><th>PB %</th><th>Size</th></tr></thead>
             <tbody id="ckptRows"></tbody>
           </table>
         </div>
@@ -646,7 +1004,7 @@
 <div class="log-drawer" id="logDrawer">
   <div class="log-header" id="logHeader">
     <strong>Live Logs</strong>
-    <select id="logJobSelect" onclick="event.stopPropagation()" style="padding:2px 6px;font-size:11px;"></select>
+    <select id="logJobSelect" onclick="event.stopPropagation()"></select>
     <span class="pill" id="logStatusPill">idle</span>
     <span class="spacer"></span>
     <label class="check-row" onclick="event.stopPropagation()" style="font-size:11px;"><input id="logAutoScroll" type="checkbox" checked /> Auto-scroll</label>
@@ -658,10 +1016,16 @@
 
 <script>
 let levelData = null;
+let archiveData = { count: 0, peak_prog: 0, peak_point: null, points: [] };
+let selectedTraj = [];
+let selectedAnoms = [];
 let allRuns = [];
 let selectedRunId = null;
 let activeJob = null;
+let lastGoalProgress = null;
 let renderMode = 'single';
+let chartWindow = 'session';
+let lastMetricsPts = [];
 let logJobId = null;
 let logCursor = 0;
 
@@ -681,7 +1045,26 @@ async function api(url, opts={}) {
   return data;
 }
 
-const optNum = id => { const v = document.getElementById(id).value.trim(); return v === '' ? null : Number(v); };
+const optNum = id => {
+  const el = document.getElementById(id);
+  const v = el ? el.value.trim() : '';
+  return v === '' ? null : Number(v);
+};
+
+function fmtNum(v, dp=1) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return '—';
+  const n = Number(v);
+  if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+  if (Math.abs(n) >= 1e4) return (n / 1e3).toFixed(1) + 'k';
+  if (Math.abs(n) >= 1e3 && dp === 0) return (n / 1e3).toFixed(1) + 'k';
+  return n.toFixed(dp);
+}
+
+function fmtTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts * 1000);
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
 
 // Tabs
 document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -690,8 +1073,18 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
     document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
     btn.classList.add('active');
     document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+    if (btn.dataset.tab === 'overview') { resizeAndDrawMap(); renderAllCharts(lastMetricsPts); }
     if (btn.dataset.tab === 'render') refreshVideos();
     if (btn.dataset.tab === 'system') { refreshCheckpoints(); refreshJobs(); }
+  };
+});
+
+// Chart window selector
+document.querySelectorAll('#chartWindowToggle button').forEach(btn => {
+  btn.onclick = () => {
+    chartWindow = btn.dataset.win;
+    document.querySelectorAll('#chartWindowToggle button').forEach(b => b.classList.toggle('active', b === btn));
+    refreshCharts();
   };
 });
 
@@ -745,20 +1138,67 @@ document.querySelectorAll('#presets button').forEach(b => {
   };
 });
 
+function renderGoalBanner(prefix, activeKind) {
+  const banner = document.getElementById(prefix + 'GoalBanner');
+  const title = document.getElementById(prefix + 'GoalTitle');
+  const pill = document.getElementById(prefix + 'GoalPill');
+  const fill = document.getElementById(prefix + 'GoalFill');
+  const chips = document.getElementById(prefix + 'GoalChips');
+  const isThisActive = activeJob && ['starting','running','stopping'].includes(activeJob.status) && activeJob.kind === activeKind;
+  if (!isThisActive || !lastGoalProgress) {
+    banner.classList.remove('active');
+    title.textContent = activeKind === 'train' ? 'No active training session' : 'No active polish session';
+    pill.textContent = 'IDLE';
+    pill.className = 'pill';
+    fill.style.width = '0%';
+    chips.innerHTML = '';
+    return;
+  }
+  const gp = lastGoalProgress;
+  banner.classList.add('active');
+  title.textContent = gp.summary || activeJob.label;
+  pill.textContent = gp.mode === 'until_stopped' ? 'Until Manually Stopped' : `${activeJob.status.toUpperCase()} • ${activeJob.elapsed_s}s`;
+  pill.className = 'pill ' + (activeJob.status === 'stopping' ? 'stopping' : 'running');
+  fill.style.width = gp.pct !== null && gp.pct !== undefined ? `${Math.max(2, Math.min(100, gp.pct))}%` : (gp.mode === 'until_stopped' ? '0%' : '100%');
+  chips.innerHTML = (gp.rules || []).map(r => `<span class="badge">${r.summary}</span>`).join('') ||
+    '<span class="badge">Until Manually Stopped</span>';
+}
+
 function updateJobControls() {
   const running = activeJob && ['starting','running','stopping'].includes(activeJob.status);
   const pill = document.getElementById('jobPill');
+  const topWrap = document.getElementById('topGoalWrap');
+  const topBar = document.getElementById('topGoalBar');
+  const topFill = document.getElementById('topGoalFill');
+  const topTxt = document.getElementById('topGoalTxt');
+
   if (running) {
     pill.textContent = `${activeJob.kind.toUpperCase()} • ${activeJob.elapsed_s}s (${activeJob.status})`;
     pill.className = 'pill ' + (activeJob.status === 'stopping' ? 'stopping' : 'running');
     document.getElementById('topStopBtn').style.display = 'inline-block';
     document.getElementById('topKillBtn').style.display = 'inline-block';
+    if (lastGoalProgress) {
+      topWrap.style.display = 'inline-flex';
+      topTxt.textContent = lastGoalProgress.summary;
+      if (lastGoalProgress.pct !== null && lastGoalProgress.pct !== undefined) {
+        topBar.style.display = 'block';
+        topFill.style.width = `${Math.max(2, Math.min(100, lastGoalProgress.pct))}%`;
+      } else {
+        topBar.style.display = 'none';
+      }
+    } else {
+      topWrap.style.display = 'none';
+    }
   } else {
     pill.textContent = 'IDLE';
     pill.className = 'pill';
+    topWrap.style.display = 'none';
     document.getElementById('topStopBtn').style.display = 'none';
     document.getElementById('topKillBtn').style.display = 'none';
   }
+  renderGoalBanner('train', 'train');
+  renderGoalBanner('polish', 'polish');
+
   document.getElementById('btnTrainStart').disabled = !!running;
   document.getElementById('btnTrainStop').disabled = !(running && activeJob.kind === 'train');
   document.getElementById('btnTrainKill').disabled = !(running && activeJob.kind === 'train');
@@ -786,9 +1226,14 @@ async function refreshTelemetry() {
   try {
     const t = await api('/api/telemetry');
     activeJob = t.active_job;
-    const cpuShow = (activeJob && t.job_cpu_cores > 0.1) ? `${t.job_cpu_cores.toFixed(1)} job / ${t.cpu_count}` : `${t.host_cores_active.toFixed(1)} / ${t.cpu_count}`;
+    lastGoalProgress = t.goal_progress || (activeJob ? activeJob.goal_progress : null);
+    const cpuShow = (activeJob && t.job_cpu_cores > 0.05)
+      ? `${t.job_cpu_cores.toFixed(1)} job / ${t.cpu_count}`
+      : `${t.host_cores_active.toFixed(1)} / ${t.cpu_count}`;
     document.getElementById('tCpu').textContent = cpuShow;
-    const ramShow = (activeJob && t.job_rss_gb > 0.05) ? `${t.job_rss_gb.toFixed(1)} / ${t.ram_cap_gb} GB` : `${t.ram_used_gb.toFixed(1)} / ${t.ram_total_gb.toFixed(0)} GB`;
+    const ramShow = (activeJob && t.job_rss_gb > 0.05)
+      ? `${t.job_rss_gb.toFixed(1)} / ${t.ram_cap_gb} GB`
+      : `${t.ram_used_gb.toFixed(1)} / ${t.ram_total_gb.toFixed(0)} GB`;
     document.getElementById('tRam').textContent = ramShow;
     document.getElementById('tFps').textContent = t.latest_fps ? `${Math.round(t.latest_fps).toLocaleString()}` : '—';
     updateJobControls();
@@ -803,10 +1248,14 @@ async function refreshStatus() {
   const st = await api('/api/status');
   activeJob = st.active_job;
   const pbTxt = st.best_completion_frames ? `${(st.best_completion_frames/60).toFixed(2)}s` : '—';
+  const peakShow = Math.max(Number(st.frontier_peak_prog || 0), Number(archiveData.peak_prog || 0));
+  const archShow = st.archive_cells || archiveData.count || 0;
   document.getElementById('overviewStats').innerHTML = `
-    <div class="stat-box"><div class="v">${st.best_progress_pct}%</div><div class="k">Best Progress</div></div>
-    <div class="stat-box"><div class="v">${pbTxt}</div><div class="k">Fastest PB</div></div>
+    <div class="stat-box"><div class="v">${Number(st.best_progress_pct).toFixed(2)}%</div><div class="k">Verified Frame-0 PB</div></div>
+    <div class="stat-box"><div class="v warn">${peakShow.toFixed(2)}%</div><div class="k">Frontier Peak</div></div>
+    <div class="stat-box"><div class="v good">${pbTxt}</div><div class="k">Fastest Completion</div></div>
     <div class="stat-box"><div class="v">${st.run_count}</div><div class="k">Curated Runs (${st.completion_count} wins)</div></div>
+    <div class="stat-box"><div class="v purple">${archShow.toLocaleString()}</div><div class="k">Archive Cells</div></div>
     <div class="stat-box"><div class="v">${st.config.cores}/${st.cpu_count}</div><div class="k">Preset: ${st.config.preset}</div></div>
   `;
   const ro = document.getElementById('roPill');
@@ -824,86 +1273,338 @@ async function refreshStatus() {
   updateJobControls();
 }
 
-function drawLineChart(id, pts, series) {
-  const cv = document.getElementById(id);
-  const ctx = cv.getContext('2d');
-  ctx.clearRect(0, 0, cv.width, cv.height);
-  if (!pts.length) {
-    ctx.fillStyle = '#8ea0c6'; ctx.font = '12px sans-serif'; ctx.fillText('No training metrics yet.', 14, 28); return;
+// ---------------------------------------------------------------------------
+// Crisp Inline SVG Chart Renderer (zero CDN, dual-axis & hover crosshair)
+// ---------------------------------------------------------------------------
+function renderSvgChart(containerId, legendId, pts, cfg) {
+  const wrap = document.getElementById(containerId);
+  const legEl = document.getElementById(legendId);
+  if (!wrap) return;
+  if (!pts || !pts.length) {
+    wrap.innerHTML = `<svg viewBox="0 0 320 152" preserveAspectRatio="none"><text x="14" y="28" fill="#8ea0c6" font-size="11">No metrics in window (${chartWindow}).</text></svg>`;
+    if (legEl) legEl.innerHTML = '';
+    return;
   }
-  const pad = 26, w = cv.width - pad*2, h = cv.height - pad*2;
-  ctx.strokeStyle = '#243255'; ctx.strokeRect(pad, pad, w, h);
-  series.forEach((s, si) => {
-    const vals = pts.map(p => Number(p[s.key] ?? 0));
-    const lo = s.min !== undefined ? s.min : Math.min(...vals);
-    const hi = s.max !== undefined ? s.max : Math.max(...vals, lo + 1e-4);
-    ctx.strokeStyle = s.color; ctx.lineWidth = 2; ctx.beginPath();
-    vals.forEach((v, i) => {
-      const x = pad + (vals.length === 1 ? w/2 : i/(vals.length-1)*w);
-      const y = pad + h - ((v - lo)/(hi - lo))*h;
-      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+
+  const W = Math.max(240, Math.round(wrap.clientWidth || 300));
+  const H = 152;
+  const dualRight = cfg.series.some(s => s.axis === 'right');
+  const padL = 36, padR = dualRight ? 34 : 10, padT = 8, padB = 20;
+  const pw = W - padL - padR;
+  const ph = H - padT - padB;
+
+  const getAxisRange = (axisName, fixedMin, fixedMax) => {
+    const ss = cfg.series.filter(s => (s.axis || 'left') === axisName);
+    let lo = Infinity, hi = -Infinity;
+    for (const s of ss) {
+      for (const p of pts) {
+        const v = Number(s.get(p));
+        if (Number.isFinite(v)) { if (v < lo) lo = v; if (v > hi) hi = v; }
+      }
+    }
+    if (!Number.isFinite(lo)) { lo = 0; hi = 1; }
+    if (fixedMin !== undefined) lo = fixedMin;
+    if (fixedMax !== undefined) hi = fixedMax;
+    if (hi <= lo) hi = lo + 1;
+    else if (fixedMax === undefined) hi = hi + (hi - lo) * 0.08;
+    return [lo, hi];
+  };
+
+  const [lMin, lMax] = getAxisRange('left', cfg.leftMin, cfg.leftMax);
+  const [rMin, rMax] = dualRight ? getAxisRange('right', cfg.rightMin, cfg.rightMax) : [0, 1];
+
+  const xOf = i => padL + (pts.length === 1 ? pw / 2 : (i / (pts.length - 1)) * pw);
+  const yOf = (v, axis) => {
+    const [lo, hi] = axis === 'right' ? [rMin, rMax] : [lMin, lMax];
+    const t = Math.max(0, Math.min(1, (v - lo) / (hi - lo)));
+    return padT + ph - t * ph;
+  };
+
+  // Grid & Left Y ticks
+  let gridSvg = '';
+  const yTicks = 4;
+  for (let k = 0; k <= yTicks; k++) {
+    const frac = k / yTicks;
+    const y = padT + ph - frac * ph;
+    const lv = lMin + frac * (lMax - lMin);
+    gridSvg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + pw}" y2="${y.toFixed(1)}" stroke="#1c2947" stroke-width="1" />`;
+    gridSvg += `<text x="${padL - 4}" y="${(y + 3).toFixed(1)}" fill="#7f93bd" font-size="9" text-anchor="end">${cfg.leftFmt ? cfg.leftFmt(lv) : fmtNum(lv, cfg.leftDp ?? 0)}</text>`;
+    if (dualRight) {
+      const rv = rMin + frac * (rMax - rMin);
+      gridSvg += `<text x="${padL + pw + 4}" y="${(y + 3).toFixed(1)}" fill="#38bdf8" font-size="9" text-anchor="start">${cfg.rightFmt ? cfg.rightFmt(rv) : fmtNum(rv, cfg.rightDp ?? 1)}</text>`;
+    }
+  }
+
+  // X ticks (first, mid, last iteration)
+  const xIdxs = pts.length >= 3 ? [0, Math.floor((pts.length - 1) / 2), pts.length - 1] : (pts.length === 2 ? [0, 1] : [0]);
+  for (const idx of xIdxs) {
+    const x = xOf(idx);
+    const itLbl = `it ${pts[idx].iteration ?? idx}`;
+    const anchor = idx === 0 ? 'start' : (idx === pts.length - 1 ? 'end' : 'middle');
+    gridSvg += `<text x="${x.toFixed(1)}" y="${H - 4}" fill="#7f93bd" font-size="9" text-anchor="${anchor}">${itLbl}</text>`;
+  }
+
+  // Series paths
+  let pathsSvg = '';
+  let legHtml = '';
+  cfg.series.forEach((s, si) => {
+    const axis = s.axis || 'left';
+    let d = '';
+    let lastVal = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const v = Number(s.get(pts[i]) ?? 0);
+      lastVal = v;
+      const x = xOf(i).toFixed(1);
+      const y = yOf(v, axis).toFixed(1);
+      d += (i === 0 ? `M${x},${y}` : `L${x},${y}`);
+    }
+    if (s.area && pts.length > 1) {
+      const areaD = `${d}L${xOf(pts.length - 1).toFixed(1)},${(padT + ph).toFixed(1)}L${xOf(0).toFixed(1)},${(padT + ph).toFixed(1)}Z`;
+      pathsSvg += `<path d="${areaD}" fill="${s.color}" fill-opacity="0.10" stroke="none" />`;
+    }
+    const dash = s.dash ? ` stroke-dasharray="${s.dash}"` : '';
+    pathsSvg += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="${s.width || 1.8}"${dash} stroke-linejoin="round" stroke-linecap="round" />`;
+    const disp = s.fmt ? s.fmt(lastVal) : fmtNum(lastVal, s.dp ?? 1);
+    legHtml += `<span style="color:${s.color};">${s.label}: <strong>${disp}</strong></span>`;
+  });
+  if (legEl) legEl.innerHTML = legHtml;
+
+  const uid = containerId;
+  wrap.innerHTML = `
+    <svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
+      ${gridSvg}
+      <rect x="${padL}" y="${padT}" width="${pw}" height="${ph}" fill="none" stroke="#243255" stroke-width="1" />
+      ${pathsSvg}
+      <line id="${uid}_xhair" x1="0" y1="${padT}" x2="0" y2="${padT + ph}" stroke="#8ea0c6" stroke-width="1" stroke-dasharray="3,2" style="display:none;" />
+      ${cfg.series.map((s, si) => `<circle id="${uid}_dot_${si}" r="3.5" fill="${s.color}" stroke="#070b15" stroke-width="1.5" style="display:none;" />`).join('')}
+      <rect id="${uid}_hit" x="${padL}" y="${padT}" width="${pw}" height="${ph}" fill="transparent" style="cursor:crosshair;" />
+    </svg>
+  `;
+
+  const hit = document.getElementById(`${uid}_hit`);
+  const xhair = document.getElementById(`${uid}_xhair`);
+  const tip = document.getElementById('chartTooltip');
+
+  hit.onmousemove = (ev) => {
+    const rect = hit.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+    const idx = Math.round(frac * (pts.length - 1));
+    const p = pts[idx];
+    const cx = xOf(idx);
+    xhair.setAttribute('x1', cx.toFixed(1));
+    xhair.setAttribute('x2', cx.toFixed(1));
+    xhair.style.display = 'block';
+    const rows = cfg.series.map((s, si) => {
+      const v = Number(s.get(p) ?? 0);
+      const cy = yOf(v, s.axis || 'left');
+      const dot = document.getElementById(`${uid}_dot_${si}`);
+      if (dot) { dot.setAttribute('cx', cx.toFixed(1)); dot.setAttribute('cy', cy.toFixed(1)); dot.style.display = 'block'; }
+      const fv = s.fmt ? s.fmt(v) : fmtNum(v, s.dp ?? 2);
+      return `<div><span style="color:${s.color};">●</span> ${s.label}: <strong>${fv}</strong></div>`;
+    }).join('');
+    tip.innerHTML = `<div style="color:var(--muted);margin-bottom:2px;">it ${p.iteration} • ${Number(p.global_step || 0).toLocaleString()} steps ${p.ts ? '• ' + fmtTime(p.ts) : ''}</div>${rows}`;
+    tip.style.display = 'block';
+    const tx = Math.min(window.innerWidth - tip.offsetWidth - 14, ev.clientX + 14);
+    const ty = Math.max(10, ev.clientY - tip.offsetHeight - 10);
+    tip.style.left = `${tx}px`;
+    tip.style.top = `${ty}px`;
+  };
+  hit.onmouseleave = () => {
+    xhair.style.display = 'none';
+    cfg.series.forEach((_, si) => {
+      const dot = document.getElementById(`${uid}_dot_${si}`);
+      if (dot) dot.style.display = 'none';
     });
-    ctx.stroke();
-    ctx.fillStyle = s.color; ctx.font = '10px sans-serif';
-    ctx.fillText(`${s.label}: ${vals[vals.length-1].toFixed(s.dp ?? 1)}`, pad + 6 + si*135, 16);
+    tip.style.display = 'none';
+  };
+}
+
+function renderAllCharts(pts) {
+  renderSvgChart('svgChartProgress', 'legProgress', pts, {
+    leftMin: 0, leftMax: 100, leftFmt: v => `${Math.round(v)}%`,
+    series: [
+      { label: 'Frontier', color: '#fbbf24', width: 1.7, get: p => p.frontier_peak_prog ?? p.iter_best_prog ?? p.best_progress ?? 0, fmt: v => v.toFixed(1) + '%' },
+      { label: 'Verified PB', color: '#38bdf8', width: 2.0, area: true, get: p => p.best_progress ?? 0, fmt: v => v.toFixed(1) + '%' },
+    ],
+  });
+  renderSvgChart('svgChartFps', 'legFps', pts, {
+    leftMin: 0, leftDp: 0,
+    series: [
+      { label: 'FPS', color: '#34d399', width: 1.9, area: true, get: p => p.fps ?? 0, fmt: v => Math.round(v).toLocaleString() },
+    ],
+  });
+  renderSvgChart('svgChartArchive', 'legArchive', pts, {
+    leftMin: 0, leftDp: 0,
+    series: [
+      { label: 'Cells', color: '#a78bfa', width: 1.9, area: true, get: p => p.archive_cells ?? 0, fmt: v => Math.round(v).toLocaleString() },
+    ],
+  });
+  renderSvgChart('svgChartEntRam', 'legEntRam', pts, {
+    leftMin: 0, leftDp: 2, rightMin: 0, rightFmt: v => `${v.toFixed(1)}G`,
+    series: [
+      { label: 'Entropy', color: '#f472b6', axis: 'left', width: 1.8, get: p => p.entropy ?? 0, fmt: v => v.toFixed(3) },
+      { label: 'RAM', color: '#38bdf8', axis: 'right', width: 1.6, dash: '4,2', get: p => p.rss_gb ?? 0, fmt: v => v.toFixed(2) + ' GB' },
+    ],
   });
 }
 
 async function refreshCharts() {
-  const data = await api('/api/metrics?limit=300');
+  const data = await api(`/api/metrics?window=${encodeURIComponent(chartWindow)}&max_points=360`);
   const pts = data.points || [];
-  drawLineChart('chartProgress', pts, [{key:'best_progress', label:'Best %', color:'#38bdf8', min:0, max:100, dp:1}]);
-  drawLineChart('chartFps', pts, [
-    {key:'fps', label:'FPS', color:'#34d399', min:0, dp:0},
-    {key:'mean_reward', label:'Rew', color:'#fbbf24', dp:3},
-  ]);
+  lastMetricsPts = pts;
+  renderAllCharts(pts);
+
   if (pts.length) {
-    const last = pts[pts.length-1];
+    const last = pts[pts.length - 1];
+    const peak = last.frontier_peak_prog ?? last.iter_best_prog ?? last.best_progress ?? 0;
     document.getElementById('trainStats').innerHTML = `
-      <div class="stat-box"><div class="v">${last.iteration}</div><div class="k">Iteration</div></div>
-      <div class="stat-box"><div class="v">${Number(last.global_step||0).toLocaleString()}</div><div class="k">Global Steps</div></div>
-      <div class="stat-box"><div class="v">${last.best_progress}%</div><div class="k">Best Progress</div></div>
-      <div class="stat-box"><div class="v">${last.archive_cells}</div><div class="k">Go-Explore Cells</div></div>
+      <div class="stat-box"><div class="v">${Number(last.iteration || 0).toLocaleString()}</div><div class="k">Iteration</div></div>
+      <div class="stat-box"><div class="v">${fmtNum(last.global_step || 0, 0)}</div><div class="k">Global Steps</div></div>
+      <div class="stat-box"><div class="v">${Number(last.best_progress || 0).toFixed(2)}%</div><div class="k">Verified Frame-0 PB</div></div>
+      <div class="stat-box"><div class="v warn">${Number(peak).toFixed(2)}%</div><div class="k">Frontier Peak</div></div>
+      <div class="stat-box"><div class="v purple">${Number(last.archive_cells || 0).toLocaleString()}</div><div class="k">Archive Cells</div></div>
+      <div class="stat-box"><div class="v good">${Math.round(last.fps || 0).toLocaleString()}</div><div class="k">Physics FPS</div></div>
     `;
-    document.getElementById('trainIterRows').innerHTML = pts.slice(-20).reverse().map(p => `
-      <tr>
-        <td>${p.iteration}</td><td>${Number(p.global_step).toLocaleString()}</td>
-        <td>${Math.round(p.fps).toLocaleString()}</td><td>${p.best_progress}%</td>
+    document.getElementById('trainIterRows').innerHTML = pts.slice(-25).reverse().map(p => {
+      const fp = p.frontier_peak_prog ?? p.iter_best_prog ?? p.best_progress ?? 0;
+      return `<tr>
+        <td>${p.iteration}</td>
+        <td>${Number(p.global_step || 0).toLocaleString()}</td>
+        <td>${Math.round(p.fps || 0).toLocaleString()}</td>
+        <td style="color:var(--accent)">${Number(p.best_progress || 0).toFixed(2)}%</td>
+        <td style="color:var(--warn)">${Number(fp).toFixed(2)}%</td>
         <td>${p.best_completion_frames ? (p.best_completion_frames/60).toFixed(2)+'s' : '—'}</td>
-        <td>${p.archive_cells}</td><td>${p.rss_gb}G</td>
-      </tr>`).join('');
+        <td>${p.archive_cells}</td>
+        <td>${p.rss_gb}G</td>
+      </tr>`;
+    }).join('');
   }
 }
 
+// ---------------------------------------------------------------------------
+// HiDPI Tower Map with Live Go-Explore Archive Dots & Frontier Peak Marker
+// ---------------------------------------------------------------------------
 function drawLevel(traj, anomalies) {
   const cv = document.getElementById('mapCanvas');
+  if (!cv) return;
+  const rect = cv.getBoundingClientRect();
+  if (rect.width < 10 || rect.height < 10) return;
+  const dpr = window.devicePixelRatio || 1;
+  const targetW = Math.round(rect.width * dpr);
+  const targetH = Math.round(rect.height * dpr);
+  if (cv.width !== targetW || cv.height !== targetH) {
+    cv.width = targetW;
+    cv.height = targetH;
+  }
   const ctx = cv.getContext('2d');
-  ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const W = rect.width;
+  const H = rect.height;
+  ctx.clearRect(0, 0, W, H);
   if (!levelData) return;
+
   const xMin = -320, xMax = 240, yMin = -3020, yMax = 120;
-  const sx = x => 20 + (x - xMin)/(xMax - xMin)*(cv.width - 40);
-  const sy = y => 16 + (y - yMin)/(yMax - yMin)*(cv.height - 32);
+  const padX = 18, padY = 16;
+  const sx = x => padX + (x - xMin) / (xMax - xMin) * (W - padX * 2);
+  const sy = y => padY + (y - yMin) / (yMax - yMin) * (H - padY * 2);
+  const cellW = Math.max(1.5, 8 * (W - padX * 2) / (xMax - xMin));
+  const cellH = Math.max(1.2, 8 * (H - padY * 2) / (yMax - yMin));
+
+  // Terrain
   ctx.fillStyle = '#334155';
   for (const [cx, cy] of (levelData.terrain_cells || [])) {
-    ctx.fillRect(sx(cx*8), sy(cy*8), Math.max(2, 8*(cv.width-40)/(xMax-xMin)), Math.max(1.5, 8*(cv.height-32)/(yMax-yMin)));
+    ctx.fillRect(sx(cx * 8), sy(cy * 8), cellW, cellH);
   }
+  // Special tiles
   const cols = {water_block:'#38bdf8', fireplace:'#fb923c', freezer_block:'#a5f3fc', cloud_block:'#e2e8f0', spring:'#4ade80'};
   for (const t of (levelData.special_tiles || [])) {
     ctx.fillStyle = cols[t.type] || '#fff';
-    ctx.fillRect(sx(t.x)-2, sy(t.y)-1, 4, 2);
+    ctx.fillRect(sx(t.x) - 1.5, sy(t.y) - 1, 3, 2);
   }
-  ctx.fillStyle = '#facc15'; ctx.beginPath(); ctx.arc(sx(levelData.spawn.x), sy(levelData.spawn.y), 5, 0, Math.PI*2); ctx.fill();
-  ctx.fillStyle = '#34d399'; ctx.beginPath(); ctx.arc(sx(levelData.goal.cx), sy(levelData.goal.cy), 6, 0, Math.PI*2); ctx.fill();
+
+  // Live Go-Explore Archive Dots
+  const showDots = document.getElementById('chkArchiveDots')?.checked !== false;
+  if (showDots && archiveData && archiveData.points && archiveData.points.length) {
+    const pts = archiveData.points;
+    for (let i = 0; i < pts.length; i++) {
+      const [ax, ay, prog, onFloor] = pts[i];
+      const pNorm = Math.max(0, Math.min(1, prog / 100));
+      if (pNorm > 0.55) ctx.fillStyle = onFloor ? 'rgba(251,191,36,0.85)' : 'rgba(251,191,36,0.5)';
+      else if (pNorm > 0.25) ctx.fillStyle = onFloor ? 'rgba(56,189,248,0.72)' : 'rgba(56,189,248,0.38)';
+      else ctx.fillStyle = onFloor ? 'rgba(129,140,248,0.55)' : 'rgba(129,140,248,0.28)';
+      ctx.beginPath();
+      ctx.arc(sx(ax), sy(ay), onFloor ? 2.1 : 1.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (archiveData.peak_point) {
+      const [px, py, pprog] = archiveData.peak_point;
+      const gx = sx(px), gy = sy(py);
+      ctx.strokeStyle = 'rgba(251,191,36,0.95)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.arc(gx, gy, 7, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath(); ctx.arc(gx, gy, 3.5, 0, Math.PI * 2); ctx.fill();
+      ctx.font = 'bold 10px -apple-system, sans-serif';
+      const lbl = `Peak ${Number(pprog).toFixed(1)}%`;
+      const tw = ctx.measureText(lbl).width + 8;
+      const lx = Math.min(W - tw - 4, gx + 10);
+      const ly = Math.max(14, gy - 6);
+      ctx.fillStyle = 'rgba(8,12,24,0.88)';
+      ctx.fillRect(lx - 3, ly - 10, tw, 14);
+      ctx.strokeStyle = 'rgba(251,191,36,0.7)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(lx - 3, ly - 10, tw, 14);
+      ctx.fillStyle = '#fbbf24';
+      ctx.fillText(lbl, lx + 1, ly);
+    }
+  }
+
+  // Spawn & Goal
+  ctx.fillStyle = '#facc15';
+  ctx.beginPath(); ctx.arc(sx(levelData.spawn.x), sy(levelData.spawn.y), 4.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#34d399';
+  ctx.beginPath(); ctx.arc(sx(levelData.goal.cx), sy(levelData.goal.cy), 5.5, 0, Math.PI * 2); ctx.fill();
+
+  // Selected Run Trajectory
   if (traj && traj.length) {
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 1.9;
     for (let i = 1; i < traj.length; i++) {
       ctx.strokeStyle = traj[i][2] ? '#38bdf8' : '#f472b6';
-      ctx.beginPath(); ctx.moveTo(sx(traj[i-1][0]), sy(traj[i-1][1])); ctx.lineTo(sx(traj[i][0]), sy(traj[i][1])); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(sx(traj[i - 1][0]), sy(traj[i - 1][1]));
+      ctx.lineTo(sx(traj[i][0]), sy(traj[i][1]));
+      ctx.stroke();
     }
   }
   for (const a of (anomalies || [])) {
-    ctx.fillStyle = '#fb7185'; ctx.beginPath(); ctx.arc(sx(a.x), sy(a.y), 5, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#fb7185';
+    ctx.beginPath(); ctx.arc(sx(a.x), sy(a.y), 4.5, 0, Math.PI * 2); ctx.fill();
   }
+}
+
+function resizeAndDrawMap() {
+  drawLevel(selectedTraj, selectedAnoms);
+}
+
+const mapCanvasEl = document.getElementById('mapCanvas');
+if (typeof ResizeObserver !== 'undefined' && mapCanvasEl) {
+  let _mapRaf = 0;
+  new ResizeObserver(() => {
+    if (_mapRaf) cancelAnimationFrame(_mapRaf);
+    _mapRaf = requestAnimationFrame(() => { _mapRaf = 0; resizeAndDrawMap(); });
+  }).observe(mapCanvasEl);
+}
+window.addEventListener('resize', () => {
+  resizeAndDrawMap();
+  if (lastMetricsPts.length) renderAllCharts(lastMetricsPts);
+});
+document.getElementById('chkArchiveDots').onchange = resizeAndDrawMap;
+
+async function refreshArchivePoints() {
+  try {
+    archiveData = await api('/api/archive/points');
+    resizeAndDrawMap();
+  } catch {}
 }
 
 async function refreshRuns() {
@@ -922,15 +1623,15 @@ async function refreshRuns() {
     const badges = r.tags.slice(0,4).map(t => `<span class="badge ${t.startsWith('anomaly_')?'anom':(t==='first_completion'||t==='pb_fastest'?'done':(t==='polished'?'pol':''))}">${t}</span>`).join('');
     const tstr = r.completed ? `${(r.completion_frames/60).toFixed(2)}s (${r.completion_frames}f)` : `${r.max_progress_pct}%`;
     return `<div class="run-item ${selectedRunId===r.run_id?'sel':''}" data-id="${r.run_id}">
-      <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;">
-        <span>${r.label}</span><span style="color:var(--accent)">${tstr}</span>
+      <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;gap:6px;">
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${r.label}</span>
+        <span style="color:var(--accent);white-space:nowrap;">${tstr}</span>
       </div>
       <div style="margin-top:4px;">${badges}</div>
     </div>`;
   }).join('') || '<div style="color:var(--muted);padding:8px;">No curated runs yet. Start Training!</div>';
   list.querySelectorAll('.run-item').forEach(el => el.onclick = () => selectRun(el.dataset.id));
 
-  // Populate dropdowns & pickers without clobbering active choices
   const fillSel = (id, prefixOpt) => {
     const el = document.getElementById(id);
     const prev = el.value;
@@ -955,7 +1656,6 @@ async function refreshRuns() {
   fillPick('rnMontPick');
   fillPick('rnGhostPick');
 
-  // Polish runs table
   const pRuns = allRuns.filter(r => r.source === 'polish' || r.tags.includes('polished'));
   document.getElementById('polishRunRows').innerHTML = pRuns.map(r => {
     const tstr = r.completed ? `${(r.completion_frames/60).toFixed(2)}s (${r.completion_frames}f)` : `${r.max_progress_pct}%`;
@@ -974,10 +1674,12 @@ async function selectRun(id) {
   document.getElementById('btnSendPolish').disabled = false;
   document.getElementById('btnSendRender').disabled = false;
   const d = await api(`/api/runs/${id}`);
+  selectedTraj = d.trajectory || [];
+  selectedAnoms = d.anomalies || [];
   document.getElementById('mapCaption').textContent = `${d.label} (${d.max_progress_pct}%)`;
-  drawLevel(d.trajectory, d.anomalies);
-  document.getElementById('anomList').innerHTML = (d.anomalies||[]).length
-    ? d.anomalies.map(a => `<div style="padding:5px;border-bottom:1px solid var(--border);"><strong style="color:var(--bad)">${a.tag}</strong> @ f${a.frame} (${a.time_s}s): ${a.detail}</div>`).join('')
+  resizeAndDrawMap();
+  document.getElementById('anomList').innerHTML = selectedAnoms.length
+    ? selectedAnoms.map(a => `<div style="padding:5px;border-bottom:1px solid var(--border);"><strong style="color:var(--bad)">${a.tag}</strong> @ f${a.frame} (${a.time_s}s): ${a.detail}</div>`).join('')
     : '<div style="color:var(--muted);padding:6px;">No anomalies flagged.</div>';
   refreshRuns();
 }
@@ -1021,6 +1723,7 @@ document.getElementById('btnTrainStart').onclick = async () => {
       no_caffeinate: document.getElementById('trNoCaff').checked,
       auto_polish: {
         enabled: document.getElementById('trAutoPol').checked,
+        only_if_completed: document.getElementById('trApOnlyCompleted').checked,
         generations: Number(document.getElementById('trApGens').value || 20),
         population: Number(document.getElementById('trApPop').value || 24),
         max_runtime_min: optNum('trApMin'),
@@ -1123,7 +1826,7 @@ document.getElementById('btnInspectRun').onclick = async () => {
 document.getElementById('btnRecordHuman').onclick = async () => {
   try {
     const job = await api('/api/record-human/start', {method:'POST'});
-    toast(`Human recorder launched (press F9 to save & auto-index)`); openLogFor(job.job_id); refreshJobs();
+    toast(`Human recorder launched in real-time (press F9 to save & auto-index)`); openLogFor(job.job_id); refreshJobs();
   } catch (e) { toast(e.message, true); }
 };
 
@@ -1133,7 +1836,7 @@ async function refreshCheckpoints() {
   const sel = document.getElementById('trResume');
   const prev = sel.value;
   sel.innerHTML = '<option value="">Fresh start (from scratch)</option>' +
-    ckpts.map(c => `<option value="${c.name}">${c.name} — it ${c.iteration ?? '?'} / ${Number(c.global_step||0).toLocaleString()} steps (${c.best_progress ?? 0}%)</option>`).join('');
+    ckpts.map(c => `<option value="${c.name}">${c.name} — it ${c.iteration ?? '?'} / ${Number(c.global_step||0).toLocaleString()} steps (PB ${c.best_progress ?? 0}%)</option>`).join('');
   if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
   document.getElementById('ckptRows').innerHTML = ckpts.map(c => `
     <tr><td>${c.name}</td><td>${c.iteration ?? '—'}</td><td>${Number(c.global_step||0).toLocaleString()}</td><td>${c.best_progress ?? 0}%</td><td>${c.size_mb} MB</td></tr>
@@ -1191,10 +1894,11 @@ async function refreshJobs() {
 // Initial bootstrap & fast polling
 (async () => {
   levelData = await api('/api/level');
-  drawLevel([], []);
+  await refreshArchivePoints();
   await Promise.all([refreshStatus(), refreshTelemetry(), refreshCharts(), refreshRuns(), refreshCheckpoints(), refreshVideos(), refreshJobs()]);
+  resizeAndDrawMap();
   setInterval(() => { refreshTelemetry(); pollLogs(); }, 1000);
-  setInterval(() => { refreshStatus(); refreshCharts(); refreshRuns(); refreshJobs(); }, 3000);
+  setInterval(() => { refreshStatus(); refreshCharts(); refreshArchivePoints(); refreshRuns(); refreshJobs(); }, 3000);
 })();
 </script>
 </body>

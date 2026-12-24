@@ -364,20 +364,19 @@ def record_human_run(output_path: Path | None = None) -> Path:
     tag 'human' so it appears immediately in the dashboard for Ghost Races.
     """
     sync_game_project(force=False)
-    from .config import RUNS_DIR, RUNS_INDEX_PATH
+    from .config import get_runs_dir, get_runs_index_path
     from .replay import ReplayData, upsert_index_entry
     from .verifier import verify_replay_single_player
     import time
 
-    out = Path(output_path).resolve() if output_path else (RUNS_DIR / f"human_{int(time.time())}.json")
+    out = Path(output_path).resolve() if output_path else (get_runs_dir() / f"human_{int(time.time())}.json")
     out.parent.mkdir(parents=True, exist_ok=True)
+    # Run in real time (omit --fixed-fps so human gameplay runs at normal 1x speed)
     cmd = [
         GODOT_BIN,
         "--windowed",
         "--resolution",
         "1280x720",
-        "--fixed-fps",
-        "60",
         "--path",
         str(GAME_ML_DIR),
         "--scene",
@@ -420,7 +419,7 @@ def record_human_run(output_path: Path | None = None) -> Path:
                     },
                 )
                 out.write_text(json.dumps(replay.to_dict(), indent=2), encoding="utf-8")
-                upsert_index_entry(replay.index_entry(out.name), RUNS_INDEX_PATH)
+                upsert_index_entry(replay.index_entry(out.name), get_runs_index_path())
         except Exception as exc:
             print(f"Warning: could not auto-index human replay {out}: {exc}")
     return out

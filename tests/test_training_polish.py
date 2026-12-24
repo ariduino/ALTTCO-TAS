@@ -3,7 +3,12 @@
 from pathlib import Path
 
 from alttco.benchmark import run_benchmark
-from alttco.config import BENCHMARK_PATH, CHECKPOINTS_DIR, METRICS_PATH, RUNS_INDEX_PATH
+from alttco.config import (
+    get_benchmark_path,
+    get_checkpoints_dir,
+    get_metrics_path,
+    get_runs_index_path,
+)
 from alttco.polisher import polish_replay
 from alttco.replay import load_index
 from alttco.trainer import train_stage1
@@ -11,7 +16,7 @@ from alttco.trainer import train_stage1
 
 def test_benchmark_selects_winner():
     res = run_benchmark(preset="quiet", workers_override=2)
-    assert BENCHMARK_PATH.exists()
+    assert get_benchmark_path().exists()
     assert res["best_mode"] in {"cpu", "hybrid", "mps"}
     assert res["best_fps"] > 0
     modes = {r["mode"] for r in res["results"]}
@@ -34,11 +39,11 @@ def test_train_resume_and_polish_smoke():
         no_caffeinate=False,
     )
     assert s1["global_step"] >= 2048
-    assert (CHECKPOINTS_DIR / "latest.pt").exists()
-    assert METRICS_PATH.exists()
-    assert RUNS_INDEX_PATH.exists()
+    assert (get_checkpoints_dir() / "latest.pt").exists()
+    assert get_metrics_path().exists()
+    assert get_runs_index_path().exists()
 
-    idx = load_index(RUNS_INDEX_PATH)
+    idx = load_index(get_runs_index_path())
     assert len(idx["runs"]) >= 1
 
     # Resume checkpoint smoke test

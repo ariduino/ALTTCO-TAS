@@ -10,7 +10,7 @@ import numpy as np
 import psutil
 from fastapi.testclient import TestClient
 
-from alttco.config import CHECKPOINTS_DIR, RENDERS_DIR, TILE_SIZE
+from alttco.config import TILE_SIZE, get_checkpoints_dir
 from alttco.dashboard import app
 from alttco.level_inspector import SPECIAL_TYPE_ORDER, LevelMap
 from alttco.polisher import polish_replay
@@ -173,7 +173,7 @@ def test_trainer_and_polisher_stop_conditions():
 def test_dashboard_v2_endpoints_and_managed_stop():
     client = TestClient(app)
 
-    assert client.get("/api/health").json()["version"] == "2.0.0"
+    assert client.get("/api/health").json()["version"] == "3.0.0"
 
     telem = client.get("/api/telemetry")
     assert telem.status_code == 200
@@ -181,7 +181,7 @@ def test_dashboard_v2_endpoints_and_managed_stop():
 
     ckpts = client.get("/api/checkpoints")
     assert ckpts.status_code == 200
-    assert len(ckpts.json()["checkpoints"]) >= 1
+    assert isinstance(ckpts.json()["checkpoints"], list)
 
     vids = client.get("/api/videos")
     assert vids.status_code == 200
@@ -248,7 +248,8 @@ def test_dashboard_v2_endpoints_and_managed_stop():
         time.sleep(0.25)
 
     assert final_status in ("stopped", "done"), f"Unexpected train stop status: {final_status}"
-    assert (CHECKPOINTS_DIR / "latest.pt").exists()
+    assert (get_checkpoints_dir() / "latest.pt").exists()
+    assert len(client.get("/api/checkpoints").json()["checkpoints"]) >= 1
 
     # Zero orphan Godot processes left behind!
     time.sleep(0.5)
@@ -388,7 +389,7 @@ def test_env_action_alignment_and_resume_persistence():
         assert job_manager.get_active_job() is None or isinstance(job_manager.get_active_job()["elapsed_s"], (int, float))
 
         # Verify latest checkpoint saved by trainer contains rnd_rms + env_state
-        ckpt_path = CHECKPOINTS_DIR / "latest.pt"
+        ckpt_path = get_checkpoints_dir() / "latest.pt"
         if ckpt_path.exists():
             ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
             assert "rnd_rms" in ckpt

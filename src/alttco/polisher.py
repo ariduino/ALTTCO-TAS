@@ -19,7 +19,7 @@ from typing import Any
 
 from rich.console import Console
 
-from .config import DEFAULT_PRESET, RUNS_DIR, RUNS_INDEX_PATH, resolve_num_workers
+from .config import DEFAULT_PRESET, get_runs_dir, get_runs_index_path, resolve_num_workers
 from .curator import RunCurator
 from .ipc import GodotWorker
 from .level_inspector import LevelMap
@@ -166,19 +166,21 @@ def _eval_batch_on_worker(
 def _select_seed_replay(replay_path: Path | None) -> Path:
     if replay_path is not None:
         return Path(replay_path)
-    idx = load_index(RUNS_INDEX_PATH)
+    idx = load_index(get_runs_index_path())
     runs = idx.get("runs", [])
-    if not runs:
+    ai_runs = [r for r in runs if r.get("source") != "human" and "human" not in (r.get("tags") or [])]
+    pool = ai_runs if ai_runs else runs
+    if not pool:
         raise FileNotFoundError("No replays found in runs/index.json. Run `alttco train` first or pass --replay.")
     runs_sorted = sorted(
-        runs,
+        pool,
         key=lambda r: (
             0 if r.get("completed") else 1,
             r.get("completion_frames") if r.get("completed") and r.get("completion_frames") is not None else 10**9,
             -float(r.get("max_progress_pct", 0.0)),
         ),
     )
-    return RUNS_DIR / runs_sorted[0]["file"]
+    return get_runs_dir() / runs_sorted[0]["file"]
 
 
 def _is_better(cand: dict[str, Any], best: dict[str, Any]) -> bool:

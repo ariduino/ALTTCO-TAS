@@ -28,6 +28,8 @@ class _RecorderTick extends Node:
 func _ready() -> void:
 	get_tree().set_meta("tas_disable_scene_change", true)
 	Engine.physics_ticks_per_second = 60
+	Engine.max_fps = 60
+	Engine.time_scale = 1.0
 	var args := OS.get_cmdline_user_args()
 	var i := 0
 	while i < args.size():

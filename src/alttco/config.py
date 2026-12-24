@@ -14,12 +14,57 @@ LEVEL_INFO_PATH = WORK_DIR / "level_info.json"
 LEVEL_MAP_PATH = WORK_DIR / "level_map.npz"
 BENCHMARK_PATH = WORK_DIR / "benchmark.json"
 DASHBOARD_CONFIG_PATH = WORK_DIR / "dashboard_config.json"
+ARCHIVE_POINTS_PATH = WORK_DIR / "archive_points.json"
 
 RUNS_DIR = WORKSPACE_ROOT / "runs"
 RUNS_INDEX_PATH = RUNS_DIR / "index.json"
 CHECKPOINTS_DIR = WORKSPACE_ROOT / "checkpoints"
 METRICS_PATH = CHECKPOINTS_DIR / "metrics.jsonl"
 RENDERS_DIR = WORKSPACE_ROOT / "renders"
+
+
+def get_checkpoints_dir() -> Path:
+    env = os.environ.get("ALTTCO_CHECKPOINTS_DIR")
+    return Path(env) if env else CHECKPOINTS_DIR
+
+
+def get_metrics_path() -> Path:
+    env = os.environ.get("ALTTCO_METRICS_PATH")
+    if env:
+        return Path(env)
+    return get_checkpoints_dir() / "metrics.jsonl"
+
+
+def get_runs_dir() -> Path:
+    env = os.environ.get("ALTTCO_RUNS_DIR")
+    return Path(env) if env else RUNS_DIR
+
+
+def get_runs_index_path() -> Path:
+    env = os.environ.get("ALTTCO_RUNS_INDEX_PATH")
+    if env:
+        return Path(env)
+    return get_runs_dir() / "index.json"
+
+
+def get_benchmark_path() -> Path:
+    env = os.environ.get("ALTTCO_BENCHMARK_PATH")
+    return Path(env) if env else BENCHMARK_PATH
+
+
+def get_dashboard_config_path() -> Path:
+    env = os.environ.get("ALTTCO_DASHBOARD_CONFIG_PATH")
+    return Path(env) if env else DASHBOARD_CONFIG_PATH
+
+
+def get_archive_points_path() -> Path:
+    env = os.environ.get("ALTTCO_ARCHIVE_POINTS_PATH")
+    return Path(env) if env else ARCHIVE_POINTS_PATH
+
+
+def get_renders_dir() -> Path:
+    env = os.environ.get("ALTTCO_RENDERS_DIR")
+    return Path(env) if env else RENDERS_DIR
 
 GODOT_OVERLAY_DIR = Path(__file__).resolve().parent / "godot_overlay"
 

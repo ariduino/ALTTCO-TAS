@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import threading
 import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
-from .config import PHYSICS_HZ, RUNS_DIR, RUNS_INDEX_PATH
+from .config import PHYSICS_HZ, get_runs_dir, get_runs_index_path
 from .sync import compute_level_hash
 
 
@@ -45,9 +49,25 @@ def rle_decode(rle: list[list[int]]) -> list[int]:
 
 def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    tmp = path.with_name(
+        f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}"
+    )
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
     tmp.replace(path)
+
+
+@contextmanager
+def index_lock(index_path: Path | None = None) -> Iterator[None]:
+    """Acquire an exclusive cross-process + cross-thread fcntl.flock lock for runs/index.json."""
+    eff_path = Path(index_path) if index_path is not None else get_runs_index_path()
+    eff_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = eff_path.with_name(eff_path.name + ".lock")
+    with lock_path.open("a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
 @dataclass
@@ -119,9 +139,10 @@ class ReplayData:
         }
 
 
-def save_replay(replay: ReplayData, runs_dir: Path = RUNS_DIR) -> Path:
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    path = runs_dir / f"{replay.run_id}.json"
+def save_replay(replay: ReplayData, runs_dir: Path | None = None) -> Path:
+    eff_dir = Path(runs_dir) if runs_dir is not None else get_runs_dir()
+    eff_dir.mkdir(parents=True, exist_ok=True)
+    path = eff_dir / f"{replay.run_id}.json"
     _atomic_write_json(path, replay.to_dict())
     return path
 
@@ -130,28 +151,32 @@ def load_replay(path: Path) -> dict[str, Any]:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def load_index(index_path: Path = RUNS_INDEX_PATH) -> dict[str, Any]:
-    if not index_path.exists():
+def load_index(index_path: Path | None = None) -> dict[str, Any]:
+    eff_path = Path(index_path) if index_path is not None else get_runs_index_path()
+    if not eff_path.exists():
         return {"version": 1, "level_hash": compute_level_hash(), "updated_at": time.time(), "runs": []}
     try:
-        return json.loads(index_path.read_text(encoding="utf-8"))
+        return json.loads(eff_path.read_text(encoding="utf-8"))
     except Exception:
         return {"version": 1, "level_hash": compute_level_hash(), "updated_at": time.time(), "runs": []}
 
 
-def save_index(index_data: dict[str, Any], index_path: Path = RUNS_INDEX_PATH) -> None:
+def save_index(index_data: dict[str, Any], index_path: Path | None = None) -> None:
+    eff_path = Path(index_path) if index_path is not None else get_runs_index_path()
     index_data["updated_at"] = time.time()
-    _atomic_write_json(index_path, index_data)
+    _atomic_write_json(eff_path, index_data)
 
 
-def upsert_index_entry(entry: dict[str, Any], index_path: Path = RUNS_INDEX_PATH) -> dict[str, Any]:
-    idx = load_index(index_path)
-    runs: list[dict[str, Any]] = idx.get("runs", [])
-    runs = [r for r in runs if r.get("run_id") != entry["run_id"]]
-    runs.append(entry)
-    idx["runs"] = runs
-    save_index(idx, index_path)
-    return idx
+def upsert_index_entry(entry: dict[str, Any], index_path: Path | None = None) -> dict[str, Any]:
+    eff_path = Path(index_path) if index_path is not None else get_runs_index_path()
+    with index_lock(eff_path):
+        idx = load_index(eff_path)
+        runs: list[dict[str, Any]] = idx.get("runs", [])
+        runs = [r for r in runs if r.get("run_id") != entry["run_id"]]
+        runs.append(entry)
+        idx["runs"] = runs
+        save_index(idx, eff_path)
+        return idx
 
 
 def filter_index_runs(
