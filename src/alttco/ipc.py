@@ -105,12 +105,14 @@ class GodotWorker:
         self,
         num_agents: int = 4,
         worker_id: int = 0,
-        timeout: float = 60.0,
+        timeout: float = 10.0,
+        startup_timeout: float = 45.0,
         log_path: str | None = None,
     ) -> None:
         self.num_agents = num_agents
         self.worker_id = worker_id
         self.timeout = timeout
+        self.startup_timeout = startup_timeout
         self.log_path = log_path
         self._server: socket.socket | None = None
         self._conn: socket.socket | None = None
@@ -126,7 +128,7 @@ class GodotWorker:
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind(("127.0.0.1", 0))
         srv.listen(1)
-        srv.settimeout(self.timeout)
+        srv.settimeout(self.startup_timeout)
         port = srv.getsockname()[1]
         self._server = srv
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import heapq
 import math
 import random
 from dataclasses import dataclass, field
@@ -132,16 +133,24 @@ class GoExploreArchive:
         if not self.cells:
             return None
         items = list(self.cells.values())
-        weights = [
-            max(
-                0.05,
-                (2.5 if c.state.get("on_floor") else 0.5)
-                * (1.0 + (c.progress_pct ** 1.35) * 0.2)
-                / math.sqrt(c.visits),
-            )
-            for c in items
-        ]
-        chosen = self.rng.choices(items, weights=weights, k=1)[0]
+        if len(items) > 40 and self.rng.random() < 0.65:
+            pool = heapq.nlargest(40, items, key=lambda c: (c.progress_pct, c.score))
+            weights = [
+                max(0.05, (2.0 if c.state.get("on_floor") else 0.7) / math.sqrt(c.visits))
+                for c in pool
+            ]
+            chosen = self.rng.choices(pool, weights=weights, k=1)[0]
+        else:
+            weights = [
+                max(
+                    0.05,
+                    (2.5 if c.state.get("on_floor") else 0.5)
+                    * (1.0 + (c.progress_pct ** 1.35) * 0.2)
+                    / math.sqrt(c.visits),
+                )
+                for c in items
+            ]
+            chosen = self.rng.choices(items, weights=weights, k=1)[0]
         chosen.visits += 1
         return chosen
 
@@ -164,8 +173,26 @@ class GoExploreArchive:
         return rescored
 
     def export_state(self, max_save: int = 2048) -> list[dict[str, Any]]:
-        """Serialize top archive cells with compact `bytes` action prefixes."""
-        items = sorted(self.cells.values(), key=lambda c: (c.score, c.progress_pct), reverse=True)[:max_save]
+        """Serialize top archive cells with compact `bytes` action prefixes.
+
+        Always preserves the top min(256, max_save) leading-edge cells by
+        (progress_pct, score) and fills the remainder by (score, progress_pct).
+        """
+        values = list(self.cells.values())
+        lead_k = min(256, max_save, len(values))
+        lead = sorted(values, key=lambda c: (c.progress_pct, c.score), reverse=True)[:lead_k]
+        seen = {c.key for c in lead}
+        rem = max(0, max_save - len(lead))
+        rest = (
+            sorted(
+                (c for c in values if c.key not in seen),
+                key=lambda c: (c.score, c.progress_pct),
+                reverse=True,
+            )[:rem]
+            if rem > 0
+            else []
+        )
+        items = lead + rest
         return [
             {
                 "key": c.key,

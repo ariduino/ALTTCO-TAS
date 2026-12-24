@@ -354,6 +354,27 @@ def test_env_action_alignment_and_resume_persistence():
         assert math.isclose(replaced.progress_pct, lm.progress_pct(expected_dpx), abs_tol=1e-4)
         assert math.isclose(replaced.score, lm.progress_pct(expected_dpx) + 8.0, abs_tol=1e-4)
 
+        # Verify leading-edge frontier focus concentrates >45% of samples in top-40 cells
+        arch_lead = GoExploreArchive(max_cells=500, seed=123)
+        for idx in range(200):
+            prog_i = float(idx) * 0.2
+            st_i = {
+                "x": float(idx * 16),
+                "y": float(-idx * 16),
+                "vx": 0.0,
+                "vy": 0.0,
+                "is_frozen": False,
+                "on_floor": (idx % 2 == 0),
+                "active_tiles": {},
+            }
+            arch_lead.maybe_add(st_i, b"b", bytes([0]), 3000.0 - prog_i * 10.0, prog_i)
+        top40_keys = {
+            c.key
+            for c in sorted(arch_lead.cells.values(), key=lambda c: (c.progress_pct, c.score), reverse=True)[:40]
+        }
+        hits = sum(1 for _ in range(400) if arch_lead.sample().key in top40_keys)  # type: ignore[union-attr]
+        assert hits / 400.0 > 0.45, f"Expected >45% top-40 samples, got {hits}/400"
+
         # Verify RunningMeanStd round-trip
         rms = RunningMeanStd()
         rms.update(np.array([1.0, 2.0, 3.0, 4.0]))
