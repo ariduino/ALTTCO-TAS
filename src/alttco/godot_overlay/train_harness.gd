@@ -38,9 +38,11 @@ var _repeat_rem: int = 0
 var _active_actions: PackedByteArray = PackedByteArray()
 var _in_step_reply_pending: bool = false
 var _ready_done: bool = false
+var _reply_sp: StreamPeerBuffer = StreamPeerBuffer.new()
 
 
 func _ready() -> void:
+	_reply_sp.big_endian = false
 	process_priority = 1000
 	get_tree().set_meta("tas_disable_scene_change", true)
 	Engine.physics_ticks_per_second = 60
@@ -81,13 +83,25 @@ func _silence_autoload_music() -> void:
 		music.autoplay = false
 
 
-func _silence_audio_recursive(node: Node) -> void:
+func _strip_headless_overhead(node: Node) -> void:
 	if node is AudioStreamPlayer:
-		node.stop()
-		node.autoplay = false
-		node.volume_db = -80.0
+		var asp := node as AudioStreamPlayer
+		asp.stop()
+		asp.autoplay = false
+		asp.volume_db = -80.0
+		asp.process_mode = Node.PROCESS_MODE_DISABLED
+	elif node is CPUParticles2D:
+		var cp := node as CPUParticles2D
+		cp.emitting = false
+		cp.visible = false
+		cp.process_mode = Node.PROCESS_MODE_DISABLED
+	elif node is GPUParticles2D:
+		var gp := node as GPUParticles2D
+		gp.emitting = false
+		gp.visible = false
+		gp.process_mode = Node.PROCESS_MODE_DISABLED
 	for c in node.get_children():
-		_silence_audio_recursive(c)
+		_strip_headless_overhead(c)
 
 
 func _create_agent(agent_id: int) -> Dictionary:
@@ -106,18 +120,28 @@ func _create_agent(agent_id: int) -> Dictionary:
 	var special_tiles: TileMapLayer = level.get_node("SpecialTiles")
 	special_tiles.update_internals()
 
-	# Silence Wind and any SFX
-	var wind := level.get_node_or_null("Wind")
-	if wind != null and wind is AudioStreamPlayer:
-		wind.stop()
-		wind.autoplay = false
+	# Free purely decorative nodes with zero script references
+	for deco_path in ["ParallaxBackground", "bkg", "Snow", "Camera2D/Snow"]:
+		var deco := level.get_node_or_null(deco_path)
+		if deco != null:
+			deco.queue_free()
+
+	# Disable Camera2D and SpeedrunTimer ticks (keep nodes alive for references)
+	var cam := level.get_node_or_null("Camera2D")
+	if cam != null:
+		if cam is Camera2D:
+			(cam as Camera2D).enabled = false
+		cam.process_mode = Node.PROCESS_MODE_DISABLED
+	var srt := level.get_node_or_null("Ui stuff/SpeedrunTimer")
+	if srt != null:
+		srt.process_mode = Node.PROCESS_MODE_DISABLED
 
 	# Keep player directly from level.tscn for initial spawn parity
 	var player := level.get_node("Player")
 	player.tas_use_virtual_input = true
 	player.tas_mask = 0
 	player.tas_prev_mask = 0
-	_silence_audio_recursive(player)
+	var freeze_timer: Timer = player.get_node("FreezeTimer")
 
 	var game_end := level.get_node("GameEnd")
 
@@ -155,21 +179,34 @@ func _create_agent(agent_id: int) -> Dictionary:
 		return a["scene_id"] < b["scene_id"]
 	)
 
+	var active_mutable: Dictionary = {}
 	var mutable_indices: Array = []
 	for idx in range(all_special.size()):
 		var t: Dictionary = all_special[idx]
 		if t["anim"] != null:
 			mutable_indices.append(idx)
-		_silence_audio_recursive(t["node"])
+			var anim_p: AnimationPlayer = t["anim"]
+			var tile_idx: int = idx
+			anim_p.animation_started.connect(func(anim_name: StringName) -> void:
+				if anim_name != &"RESET":
+					active_mutable[tile_idx] = true
+			)
+			anim_p.animation_finished.connect(func(_anim_name: StringName) -> void:
+				active_mutable.erase(tile_idx)
+			)
+
+	_strip_headless_overhead(level)
 
 	return {
 		"id": agent_id,
 		"sv": sv,
 		"level": level,
 		"player": player,
+		"freeze_timer": freeze_timer,
 		"game_end": game_end,
 		"special": all_special,
 		"mutable_indices": mutable_indices,
+		"active_mutable": active_mutable,
 		"frame": 0,
 		"completed": false,
 		"just_completed": false,
@@ -228,6 +265,7 @@ func _read_exact(n: int) -> PackedByteArray:
 		return out
 	out.resize(n)
 	var offset := 0
+	var wait_us: int = 20
 	while offset < n:
 		_peer.poll()
 		var st := _peer.get_status()
@@ -235,6 +273,7 @@ func _read_exact(n: int) -> PackedByteArray:
 			return PackedByteArray()
 		var avail := _peer.get_available_bytes()
 		if avail > 0:
+			wait_us = 20
 			var want: int = mini(avail, n - offset)
 			var res := _peer.get_data(want)
 			if res[0] != OK:
@@ -244,7 +283,8 @@ func _read_exact(n: int) -> PackedByteArray:
 				out[offset + j] = chunk[j]
 			offset += chunk.size()
 		else:
-			OS.delay_usec(10)
+			OS.delay_usec(wait_us)
+			wait_us = mini(500, wait_us * 2)
 	return out
 
 
@@ -267,8 +307,11 @@ func _reset_agent(agent: Dictionary) -> void:
 	new_player.tas_mask = 0
 	new_player.tas_prev_mask = 0
 	level.add_child(new_player)
-	_silence_audio_recursive(new_player)
+	_strip_headless_overhead(new_player)
 	agent["player"] = new_player
+	agent["freeze_timer"] = new_player.get_node("FreezeTimer")
+	var active_mutable: Dictionary = agent["active_mutable"]
+	active_mutable.clear()
 
 	# Reset all mutable special tiles to default state
 	var all_special: Array = agent["special"]
@@ -307,7 +350,7 @@ func _reset_agent(agent: Dictionary) -> void:
 
 func _build_snapshot_blob(agent: Dictionary) -> PackedByteArray:
 	var p: CharacterBody2D = agent["player"]
-	var ft: Timer = p.get_node("FreezeTimer")
+	var ft: Timer = agent["freeze_timer"]
 	var sp := StreamPeerBuffer.new()
 	sp.big_endian = false
 	# Player state
@@ -342,14 +385,22 @@ func _build_snapshot_blob(agent: Dictionary) -> PackedByteArray:
 	sp.put_u16(int(agent["freeze_count"]))
 	sp.put_double(float(agent["peak_speed"]))
 
-	# Sparse active mutable special tiles
+	# Sparse active mutable special tiles (tracked via AnimationPlayer signals)
 	var active_entries := []
 	var all_special: Array = agent["special"]
-	for idx in agent["mutable_indices"]:
-		var t: Dictionary = all_special[idx]
-		var anim: AnimationPlayer = t["anim"]
-		if anim.is_playing():
-			active_entries.append([idx, float(anim.current_animation_position)])
+	var active_mutable: Dictionary = agent["active_mutable"]
+	if not active_mutable.is_empty():
+		var keys := active_mutable.keys()
+		if keys.size() > 1:
+			keys.sort()
+		for k in keys:
+			var idx: int = int(k)
+			var t: Dictionary = all_special[idx]
+			var anim: AnimationPlayer = t["anim"]
+			if anim.is_playing():
+				active_entries.append([idx, float(anim.current_animation_position)])
+			else:
+				active_mutable.erase(idx)
 	sp.put_u16(active_entries.size())
 	for e in active_entries:
 		sp.put_u16(int(e[0]))
@@ -414,6 +465,7 @@ func _restore_snapshot_blob(agent: Dictionary, blob: PackedByteArray) -> bool:
 
 	var n_active := sp.get_u16()
 	var all_special: Array = agent["special"]
+	var active_mutable: Dictionary = agent["active_mutable"]
 	for _k in range(n_active):
 		var idx := sp.get_u16()
 		var anim_pos := sp.get_float()
@@ -424,22 +476,23 @@ func _restore_snapshot_blob(agent: Dictionary, blob: PackedByteArray) -> bool:
 			if anim != null and aname != "":
 				anim.play(aname)
 				anim.seek(anim_pos, true)
+				active_mutable[idx] = true
 
 	return true
 
 
 func _pack_step_reply() -> PackedByteArray:
-	var sp := StreamPeerBuffer.new()
-	sp.big_endian = false
-	sp.put_u16(_agents.size())
+	_reply_sp.clear()
+	_reply_sp.big_endian = false
+	_reply_sp.put_u16(_agents.size())
 	for agent in _agents:
 		var p: CharacterBody2D = agent["player"]
-		var ft: Timer = p.get_node("FreezeTimer")
-		sp.put_u32(int(agent["frame"]))
-		sp.put_float(p.position.x)
-		sp.put_float(p.position.y)
-		sp.put_float(p.velocity.x)
-		sp.put_float(p.velocity.y)
+		var ft: Timer = agent["freeze_timer"]
+		_reply_sp.put_u32(int(agent["frame"]))
+		_reply_sp.put_float(p.position.x)
+		_reply_sp.put_float(p.position.y)
+		_reply_sp.put_float(p.velocity.x)
+		_reply_sp.put_float(p.velocity.y)
 		var flags := 0
 		if p.is_on_floor():
 			flags |= 1
@@ -457,30 +510,38 @@ func _pack_step_reply() -> PackedByteArray:
 			flags |= 64
 		if bool(agent["just_completed"]):
 			flags |= 128
-		sp.put_u8(flags)
-		sp.put_8(int(p.facing_dir))
-		sp.put_8(int(p.slide_dir))
-		sp.put_float(0.0 if ft.is_stopped() else float(ft.time_left))
-		sp.put_float(float(p.coyote_timer))
-		sp.put_float(float(p.jump_buffer_timer))
-		sp.put_u16(int(agent["freeze_count"]))
-		sp.put_float(float(agent["peak_speed"]))
+		_reply_sp.put_u8(flags)
+		_reply_sp.put_8(int(p.facing_dir))
+		_reply_sp.put_8(int(p.slide_dir))
+		_reply_sp.put_float(0.0 if ft.is_stopped() else float(ft.time_left))
+		_reply_sp.put_float(float(p.coyote_timer))
+		_reply_sp.put_float(float(p.jump_buffer_timer))
+		_reply_sp.put_u16(int(agent["freeze_count"]))
+		_reply_sp.put_float(float(agent["peak_speed"]))
 
-		# Sparse active mutable special tiles (id, normalized_progress)
+		# Sparse active mutable special tiles (id, normalized_progress) via signal tracking
 		var active_entries := []
 		var all_special: Array = agent["special"]
-		for idx in agent["mutable_indices"]:
-			var t: Dictionary = all_special[idx]
-			var anim: AnimationPlayer = t["anim"]
-			if anim.is_playing():
-				var dur: float = maxf(0.001, anim.current_animation_length)
-				active_entries.append([idx, float(anim.current_animation_position / dur)])
-		sp.put_u16(active_entries.size())
+		var active_mutable: Dictionary = agent["active_mutable"]
+		if not active_mutable.is_empty():
+			var keys := active_mutable.keys()
+			if keys.size() > 1:
+				keys.sort()
+			for k in keys:
+				var idx: int = int(k)
+				var t: Dictionary = all_special[idx]
+				var anim: AnimationPlayer = t["anim"]
+				if anim.is_playing():
+					var dur: float = maxf(0.001, anim.current_animation_length)
+					active_entries.append([idx, float(anim.current_animation_position / dur)])
+				else:
+					active_mutable.erase(idx)
+		_reply_sp.put_u16(active_entries.size())
 		for e in active_entries:
-			sp.put_u16(int(e[0]))
-			sp.put_float(float(e[1]))
+			_reply_sp.put_u16(int(e[0]))
+			_reply_sp.put_float(float(e[1]))
 
-	var data := sp.data_array
+	var data := _reply_sp.data_array
 	var hdr := PackedByteArray()
 	hdr.resize(4)
 	hdr.encode_u32(0, data.size())

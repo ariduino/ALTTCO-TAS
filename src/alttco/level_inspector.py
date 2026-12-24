@@ -29,6 +29,8 @@ from .config import (
     WORK_DIR,
 )
 
+BFS_VERSION = 2
+
 # Scene ID -> canonical ordering used in observation vector
 SPECIAL_TYPE_ORDER = [
     "water_block",
@@ -176,11 +178,14 @@ def parse_level_tscn(level_path: Path | None = None) -> dict[str, Any]:
 
 
 def build_bfs_distance_map(level_data: dict[str, Any]) -> dict[str, Any]:
-    """Compute 2D 8-connected Dijkstra distance-to-goal map with Euclidean fallback.
+    """Compute jump-reachability-aware 2D 8-connected Dijkstra distance-to-goal map.
 
-    WaterBlock and CloudBlock (and all other SpecialTiles) remain traversable.
-    Solid terrain, unreachable pockets, and OOB regions receive a smooth
-    nearest-reachable BFS + Euclidean distance fallback.
+    Models ALTTCO's physical jump envelope (45 px max jump height = 5.625 tiles,
+    with margin -> 6 tiles) and spring boost (80 px = 10 tiles, with margin -> 11 tiles),
+    allowing upward traversal only from cells within jump/spring reach of standable
+    terrain, water_block, or cloud_block surfaces. Falls back to unconstrained 8-connected
+    Dijkstra if spawn is somehow unreachable. Solid terrain, unreachable pockets, and OOB
+    regions receive a smooth nearest-reachable BFS + Euclidean distance fallback.
     """
     terrain = level_data["terrain_cells"]
     goal = level_data["goal"]
@@ -210,17 +215,50 @@ def build_bfs_distance_map(level_data: dict[str, Any]) -> dict[str, Any]:
     for cx, cy in terrain:
         solid[cy - min_cy, cx - min_cx] = 1
 
-    # Goal cells are always marked traversable seeds (cost = 0)
-    dist = np.full((height, width), np.inf, dtype=np.float32)
-    pq: list[tuple[float, int, int]] = []
-    for cy in range(goal_cymin, goal_cymax + 1):
-        for cx in range(goal_cxmin, goal_cxmax + 1):
-            gx, gy = cx - min_cx, cy - min_cy
-            if 0 <= gx < width and 0 <= gy < height:
-                dist[gy, gx] = 0.0
-                heapq.heappush(pq, (0.0, gx, gy))
+    # Build standable surface mask (terrain + freezable water_block + cloud_block) and spring mask
+    standable = solid.copy()
+    spring_mask = np.zeros((height, width), dtype=np.uint8)
+    for st in level_data.get("special_tiles", []):
+        sgx, sgy = st["cx"] - min_cx, st["cy"] - min_cy
+        if 0 <= sgx < width and 0 <= sgy < height:
+            if st["scene_id"] in (2, 5):
+                standable[sgy, sgx] = 1
+            elif st["scene_id"] == 6:
+                spring_mask[sgy, sgx] = 1
 
-    # 8-connected Dijkstra backward from GameEnd (no corner-cutting through two solids)
+    # Vertical height above nearest standable surface in the same column
+    h_above = np.full((height, width), 999, dtype=np.int32)
+    for x in range(width):
+        last_stand = -1
+        for y in range(height - 1, -1, -1):
+            if standable[y, x]:
+                last_stand = y
+                h_above[y, x] = 0
+            elif last_stand != -1:
+                h_above[y, x] = last_stand - y
+
+    # Parabolic jump arc reach off ledges across dx in [-4..4]
+    h_arc = h_above.copy()
+    for dx in range(-4, 5):
+        shifted = np.full_like(h_above, 999)
+        if dx < 0:
+            shifted[:, -dx:] = h_above[:, : width + dx]
+        elif dx > 0:
+            shifted[:, : width - dx] = h_above[:, dx:]
+        else:
+            shifted = h_above
+        extra = max(0, abs(dx) - 2)
+        h_arc = np.minimum(h_arc, shifted + extra)
+
+    # Spring boost envelope: 80 px spring = 10 tiles (+1 margin)
+    spring_boost = np.zeros((height, width), dtype=np.uint8)
+    sy_arr, sx_arr = np.nonzero(spring_mask)
+    for sy, sx in zip(sy_arr.tolist(), sx_arr.tolist()):
+        spring_boost[max(0, sy - 11) : min(height, sy + 1), max(0, sx - 4) : min(width, sx + 5)] = 1
+
+    # Normal max jump height is 45 px (5.625 tiles -> 6 tiles with margin)
+    can_climb = (h_arc <= 6) | (spring_boost > 0)
+
     sqrt2 = math.sqrt(2.0)
     neighbors = [
         (1, 0, 1.0),
@@ -232,23 +270,45 @@ def build_bfs_distance_map(level_data: dict[str, Any]) -> dict[str, Any]:
         (1, -1, sqrt2),
         (-1, -1, sqrt2),
     ]
-    while pq:
-        d, x, y = heapq.heappop(pq)
-        if d > dist[y, x]:
-            continue
-        for dx, dy, w in neighbors:
-            nx, ny = x + dx, y + dy
-            if nx < 0 or nx >= width or ny < 0 or ny >= height:
+
+    def _run_dijkstra(enforce_jump: bool) -> np.ndarray:
+        d_arr = np.full((height, width), np.inf, dtype=np.float32)
+        pq: list[tuple[float, int, int]] = []
+        for cy in range(goal_cymin, goal_cymax + 1):
+            for cx in range(goal_cxmin, goal_cxmax + 1):
+                gx, gy = cx - min_cx, cy - min_cy
+                if 0 <= gx < width and 0 <= gy < height:
+                    d_arr[gy, gx] = 0.0
+                    heapq.heappush(pq, (0.0, gx, gy))
+        while pq:
+            d, x, y = heapq.heappop(pq)
+            if d > d_arr[y, x]:
                 continue
-            if solid[ny, nx]:
-                continue
-            if dx != 0 and dy != 0:
-                if solid[y, nx] and solid[ny, x]:
+            for dx, dy, w in neighbors:
+                nx, ny = x + dx, y + dy
+                if nx < 0 or nx >= width or ny < 0 or ny >= height:
                     continue
-            nd = d + w
-            if nd < dist[ny, nx]:
-                dist[ny, nx] = nd
-                heapq.heappush(pq, (nd, nx, ny))
+                if solid[ny, nx]:
+                    continue
+                if dx != 0 and dy != 0:
+                    if solid[y, nx] and solid[ny, x]:
+                        continue
+                # Backward edge (x, y) -> (nx, ny) means forward player moves (nx, ny) -> (x, y).
+                # dy > 0 => ny > y => forward player moves upward, requiring jump/spring reach.
+                if enforce_jump and dy > 0 and not can_climb[ny, nx]:
+                    continue
+                nd = d + w
+                if nd < d_arr[ny, nx]:
+                    d_arr[ny, nx] = nd
+                    heapq.heappush(pq, (nd, nx, ny))
+        return d_arr
+
+    dist = _run_dijkstra(enforce_jump=True)
+
+    s_gx = max(0, min(width - 1, spawn_cx - min_cx))
+    s_gy = max(0, min(height - 1, spawn_cy - min_cy))
+    if not np.isfinite(dist[s_gy, s_gx]):
+        dist = _run_dijkstra(enforce_jump=False)
 
     reachable_mask = np.isfinite(dist)
 
@@ -334,6 +394,7 @@ def build_bfs_distance_map(level_data: dict[str, Any]) -> dict[str, Any]:
         special_ids[tname] = np.array(ids, dtype=np.int32) if ids else np.zeros((0,), dtype=np.int32)
 
     return {
+        "bfs_version": BFS_VERSION,
         "min_cx": min_cx,
         "max_cx": max_cx,
         "min_cy": min_cy,
@@ -371,6 +432,7 @@ def inspect_and_save(
     info_out = {
         **level_data,
         "grid": {
+            "bfs_version": bfs["bfs_version"],
             "min_cx": bfs["min_cx"],
             "max_cx": bfs["max_cx"],
             "min_cy": bfs["min_cy"],
@@ -384,6 +446,7 @@ def inspect_and_save(
     info_path.write_text(json.dumps(info_out, indent=2), encoding="utf-8")
 
     save_kwargs: dict[str, Any] = {
+        "bfs_version": np.int32(bfs["bfs_version"]),
         "min_cx": np.int32(bfs["min_cx"]),
         "max_cx": np.int32(bfs["max_cx"]),
         "min_cy": np.int32(bfs["min_cy"]),
@@ -432,9 +495,16 @@ class LevelMap:
     )
 
     def __init__(self, map_path: Path = LEVEL_MAP_PATH) -> None:
-        if not map_path.exists():
-            inspect_and_save()
+        need_rebuild = not map_path.exists()
+        if not need_rebuild:
+            with np.load(map_path) as probe:
+                ver = int(probe["bfs_version"]) if "bfs_version" in probe.files else 1
+                if ver < BFS_VERSION:
+                    need_rebuild = True
+        if need_rebuild:
+            inspect_and_save(map_path=map_path)
         data = np.load(map_path)
+        self.bfs_version = int(data["bfs_version"]) if "bfs_version" in data.files else 1
         self.min_cx = int(data["min_cx"])
         self.max_cx = int(data["max_cx"])
         self.min_cy = int(data["min_cy"])

@@ -85,19 +85,30 @@ class GoExploreArchive:
         interesting: bool = False,
     ) -> bool:
         key = self.cell_key(st)
+        on_floor = bool(st.get("on_floor", False))
+        # Bonus priority for furthest progress, grounded landings, frozen-on-water / velocity spikes
+        prio = (
+            progress_pct
+            + (8.0 if on_floor else 0.0)
+            + (15.0 if interesting else 0.0)
+            + (5.0 if st.get("active_tiles") else 0.0)
+        )
         existing = self.cells.get(key)
         if existing is not None:
-            if len(action_prefix) < len(existing.action_prefix):
+            ex_floor = bool(existing.state.get("on_floor", False))
+            should_replace = (on_floor and not ex_floor) or (
+                on_floor == ex_floor and len(action_prefix) < len(existing.action_prefix)
+            )
+            if should_replace:
                 existing.blob = blob
                 existing.action_prefix = bytes(action_prefix)
                 existing.best_dist_px = min(existing.best_dist_px, dist_px)
                 existing.progress_pct = max(existing.progress_pct, progress_pct)
+                existing.score = max(existing.score, prio)
                 existing.state = _compact_state(st)
                 return True
             return False
 
-        # Bonus priority for furthest progress / frozen-on-water / velocity spikes
-        prio = progress_pct + (15.0 if interesting else 0.0) + (5.0 if st["active_tiles"] else 0.0)
         self.cells[key] = ArchiveCell(
             key=key,
             blob=blob,
@@ -121,10 +132,36 @@ class GoExploreArchive:
         if not self.cells:
             return None
         items = list(self.cells.values())
-        weights = [max(0.1, (1.0 + (c.progress_pct ** 1.35) * 0.2) / math.sqrt(c.visits)) for c in items]
+        weights = [
+            max(
+                0.05,
+                (2.5 if c.state.get("on_floor") else 0.5)
+                * (1.0 + (c.progress_pct ** 1.35) * 0.2)
+                / math.sqrt(c.visits),
+            )
+            for c in items
+        ]
         chosen = self.rng.choices(items, weights=weights, k=1)[0]
         chosen.visits += 1
         return chosen
+
+    def rescore(self, level_map: LevelMap) -> int:
+        """Recompute archive distances, progress percentages, and scores against level_map."""
+        rescored = 0
+        for c in self.cells.values():
+            st = c.state
+            if st and "x" in st and "y" in st:
+                dpx, _, _ = level_map.query_dist_and_grad(float(st["x"]), float(st["y"]))
+                prog = level_map.progress_pct(dpx)
+                c.best_dist_px = float(dpx)
+                c.progress_pct = float(prog)
+                c.score = (
+                    float(prog)
+                    + (8.0 if st.get("on_floor") else 0.0)
+                    + (5.0 if st.get("active_tiles") else 0.0)
+                )
+                rescored += 1
+        return rescored
 
     def export_state(self, max_save: int = 2048) -> list[dict[str, Any]]:
         """Serialize top archive cells with compact `bytes` action prefixes."""
@@ -337,11 +374,17 @@ class GodotVecEnv:
             interesting = anomaly_hint or (st["is_frozen"] and st["on_floor"]) or (dpx < self.global_best_dist - 12.0)
             if dpx < self.global_best_dist:
                 self.global_best_dist = dpx
+            existing_cell = self.archive.cells.get(ckey)
+            wants_floor_upgrade = bool(
+                st["on_floor"]
+                and existing_cell is not None
+                and not bool(existing_cell.state.get("on_floor", False))
+            )
             if not st["completed"] and (
-                ckey not in self.archive.cells or interesting
+                existing_cell is None or interesting or wants_floor_upgrade
             ):
                 if len(self.ep_actions[i]) <= self.max_episode_frames * 2:
-                    if len(snap_candidates) < 6 and (interesting or cnt == 1):
+                    if len(snap_candidates) < 6 and (interesting or cnt == 1 or wants_floor_upgrade):
                         snap_candidates.append((i, st, dpx, prog, interesting))
 
             # Completion bonus
@@ -467,16 +510,29 @@ class GodotVecEnv:
             "global_best_dist": float(self.global_best_dist),
         }
 
-    def load_resume_state(self, state: dict[str, Any] | None) -> None:
-        """Restore Go-Explore archive + visitation counts from checkpoint."""
+    def load_resume_state(self, state: dict[str, Any] | None, rescore_bfs: bool = False) -> int:
+        """Restore Go-Explore archive + visitation counts from checkpoint.
+
+        When rescore_bfs=True, recomputes every archived cell's distance, progress,
+        and score against the upgraded level map and resets global_best_dist.
+        Returns the number of rescored archive cells.
+        """
         if not state:
-            return
+            return 0
         if state.get("archive"):
             self.archive.load_state(state["archive"])
         if state.get("visit_counts"):
             self.visit_counts = {tuple(int(v) for v in k): int(c) for k, c in state["visit_counts"].items()}  # type: ignore[misc]
+        if rescore_bfs:
+            n_rescored = self.archive.rescore(self.level_map)
+            self.global_best_dist = min(
+                [self.level_map.spawn_dist_px]
+                + [c.best_dist_px for c in self.archive.cells.values()]
+            )
+            return n_rescored
         if state.get("global_best_dist") is not None:
             self.global_best_dist = min(float(self.global_best_dist), float(state["global_best_dist"]))
+        return 0
 
     def trim_memory(self) -> None:
         if len(self.archive.cells) > 4096:

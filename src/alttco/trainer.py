@@ -174,6 +174,8 @@ def train_stage1(
     cur_action_repeat = max(1, action_repeat)
 
     resume_env_state: dict[str, Any] | None = None
+    ckpt_bfs_ver = level_map.bfs_version
+    bfs_upgraded = False
 
     # Resume from checkpoint
     if resume:
@@ -189,6 +191,8 @@ def train_stage1(
         if ckpt.get("rnd_rms"):
             rnd_rms.load_state_dict(ckpt["rnd_rms"])
         resume_env_state = ckpt.get("env_state")
+        ckpt_bfs_ver = int(ckpt.get("bfs_version", 1))
+        bfs_upgraded = ckpt_bfs_ver != level_map.bfs_version
         start_step = int(ckpt.get("global_step", 0))
         iteration = int(ckpt.get("iteration", 0))
         best_progress = max(best_progress, float(ckpt.get("best_progress", 0.0)))
@@ -243,6 +247,7 @@ def train_stage1(
             "iteration": iteration,
             "best_progress": best_progress,
             "best_completion_frames": best_completion_frames,
+            "bfs_version": level_map.bfs_version,
             "action_repeat": cur_action_repeat,
             "preset": preset,
             "workers": n_workers,
@@ -300,7 +305,14 @@ def train_stage1(
             level_map=level_map,
         ) as env:
             if resume_env_state is not None:
-                env.load_resume_state(resume_env_state)
+                n_rescored = env.load_resume_state(resume_env_state, rescore_bfs=bfs_upgraded)
+                if bfs_upgraded:
+                    best_progress = max((c.progress_pct for c in env.archive.cells.values()), default=0.0)
+                    session_prev_best_prog = best_progress
+                    console.print(
+                        f"[cyan]BFS map upgraded v{ckpt_bfs_ver} -> v{level_map.bfs_version}; "
+                        f"re-scored {n_rescored} archive cells (PB baseline={best_progress:.2f}%)[/]"
+                    )
             obs = env.reset_all()
             n_envs = env.num_envs
 

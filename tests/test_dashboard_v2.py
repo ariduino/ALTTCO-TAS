@@ -327,6 +327,33 @@ def test_env_action_alignment_and_resume_persistence():
         assert arch.cell_key(high_st) in arch.cells
         assert arch.cell_key(low_st) not in arch.cells
 
+        # Verify grounded replacement (on_floor=True replaces on_floor=False even with longer prefix)
+        from alttco.level_inspector import LevelMap
+        arch_floor = GoExploreArchive(max_cells=4, seed=0)
+        air_st = {"x": 97.3, "y": -440.9, "vx": 0.0, "vy": 0.0, "is_frozen": False, "on_floor": False, "active_tiles": {}}
+        gnd_st = {"x": 97.5, "y": -440.5, "vx": 0.0, "vy": 0.0, "is_frozen": False, "on_floor": True, "active_tiles": {}}
+        assert arch_floor.cell_key(air_st) == arch_floor.cell_key(gnd_st)
+        assert arch_floor.maybe_add(air_st, b"air", bytes([2] * 10), 2600.0, 15.7)
+        assert arch_floor.maybe_add(gnd_st, b"gnd", bytes([2] * 20), 2600.0, 15.7)
+        replaced = arch_floor.cells[arch_floor.cell_key(gnd_st)]
+        assert replaced.blob == b"gnd"
+        assert replaced.state.get("on_floor") is True
+        # Air state must NOT overwrite grounded cell even with shorter prefix
+        assert not arch_floor.maybe_add(air_st, b"air2", bytes([2] * 5), 2600.0, 15.7)
+        assert arch_floor.cells[arch_floor.cell_key(gnd_st)].blob == b"gnd"
+
+        # Verify rescore() updates stale distances/scores against current LevelMap
+        lm = LevelMap()
+        replaced.best_dist_px = 999.0
+        replaced.progress_pct = 99.0
+        replaced.score = 99.0
+        n_rescored = arch_floor.rescore(lm)
+        assert n_rescored == 1
+        expected_dpx, _, _ = lm.query_dist_and_grad(97.5, -440.5)
+        assert math.isclose(replaced.best_dist_px, expected_dpx, abs_tol=1e-4)
+        assert math.isclose(replaced.progress_pct, lm.progress_pct(expected_dpx), abs_tol=1e-4)
+        assert math.isclose(replaced.score, lm.progress_pct(expected_dpx) + 8.0, abs_tol=1e-4)
+
         # Verify RunningMeanStd round-trip
         rms = RunningMeanStd()
         rms.update(np.array([1.0, 2.0, 3.0, 4.0]))
