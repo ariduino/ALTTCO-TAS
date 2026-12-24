@@ -70,8 +70,15 @@
     font-size: 11px;
     color: var(--muted);
     white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
   }
   .pill strong { color: var(--text); font-weight: 600; }
+  .pill-job { width: 196px; justify-content: center; }
+  .pill-cpu { width: 142px; justify-content: space-between; }
+  .pill-ram { width: 138px; justify-content: space-between; }
+  .pill-fps { width: 98px; justify-content: space-between; }
+  .pill-ro { width: 148px; justify-content: center; }
   .pill.running { border-color: var(--accent); color: var(--accent); background: rgba(56,189,248,0.12); }
   .pill.stopping { border-color: var(--warn); color: var(--warn); background: rgba(251,191,36,0.12); }
   .pill.good { border-color: rgba(52,211,153,0.45); color: var(--good); }
@@ -90,7 +97,9 @@
     font-size: 11px;
     color: var(--text);
     white-space: nowrap;
-    max-width: 360px;
+    width: 320px;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
   }
   .top-goal-bar {
     width: 76px;
@@ -591,17 +600,17 @@
 <header class="topbar">
   <div class="brand">ALTTCO <span>TAS</span> Control Center <small>v3</small></div>
   <div class="telem-group">
-    <div class="pill" id="jobPill">IDLE</div>
+    <div class="pill pill-job" id="jobPill">IDLE</div>
     <div class="top-goal" id="topGoalWrap">
       <div class="top-goal-bar" id="topGoalBar"><div class="top-goal-fill" id="topGoalFill"></div></div>
       <span class="top-goal-txt" id="topGoalTxt">Until Manually Stopped</span>
     </div>
     <button class="btn btn-warn btn-sm" id="topStopBtn" style="display:none;">Stop</button>
     <button class="btn btn-danger btn-sm" id="topKillBtn" style="display:none;">Force Kill</button>
-    <div class="pill">CPU <strong id="tCpu">0.0 / 15</strong></div>
-    <div class="pill">RAM <strong id="tRam">0.0 / 16 GB</strong></div>
-    <div class="pill">FPS <strong id="tFps">—</strong></div>
-    <div class="pill" id="roPill">ALTTCO/ <strong>OK</strong></div>
+    <div class="pill pill-cpu">CPU <strong id="tCpu">0.0 / 15</strong></div>
+    <div class="pill pill-ram">RAM <strong id="tRam">0.0 / 16 GB</strong></div>
+    <div class="pill pill-fps">FPS <strong id="tFps">—</strong></div>
+    <div class="pill pill-ro" id="roPill">ALTTCO/ <strong>OK</strong></div>
   </div>
   <div class="spacer"></div>
   <div class="preset-bar" id="presets">
@@ -1190,7 +1199,7 @@ function updateJobControls() {
 
   if (running) {
     pill.textContent = `${activeJob.kind.toUpperCase()} • ${activeJob.elapsed_s}s (${activeJob.status})`;
-    pill.className = 'pill ' + (activeJob.status === 'stopping' ? 'stopping' : 'running');
+    pill.className = 'pill pill-job ' + (activeJob.status === 'stopping' ? 'stopping' : 'running');
     document.getElementById('topStopBtn').style.display = 'inline-block';
     document.getElementById('topKillBtn').style.display = 'inline-block';
     if (lastGoalProgress) {
@@ -1207,7 +1216,7 @@ function updateJobControls() {
     }
   } else {
     pill.textContent = 'IDLE';
-    pill.className = 'pill';
+    pill.className = 'pill pill-job';
     topWrap.style.display = 'none';
     document.getElementById('topStopBtn').style.display = 'none';
     document.getElementById('topKillBtn').style.display = 'none';
@@ -1293,7 +1302,7 @@ async function refreshStatus() {
     <div class="stat-box"><div class="v">${st.config.cores}/${st.cpu_count}</div><div class="k">Preset: ${st.config.preset}</div></div>
   `;
   const ro = document.getElementById('roPill');
-  ro.className = 'pill ' + (st.alttco_readonly_ok ? 'good' : 'bad');
+  ro.className = 'pill pill-ro ' + (st.alttco_readonly_ok ? 'good' : 'bad');
   ro.innerHTML = `ALTTCO/ <strong>${st.alttco_readonly_ok ? `RO OK (${st.alttco_file_count})` : 'MODIFIED!'}</strong>`;
   document.querySelectorAll('#presets button').forEach(b => b.classList.toggle('active', b.dataset.preset === st.config.preset));
   if (st.benchmark) {
