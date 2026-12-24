@@ -46,7 +46,7 @@ def _compact_state(st: dict[str, Any]) -> dict[str, Any]:
 class ArchiveCell:
     key: tuple[int, int, int, int]
     blob: bytes
-    action_prefix: list[int]
+    action_prefix: bytes
     best_dist_px: float
     progress_pct: float
     visits: int = 1
@@ -55,9 +55,14 @@ class ArchiveCell:
 
 
 class GoExploreArchive:
-    """Frontier archive storing interesting states (furthest cells, frozen water, high velocity)."""
+    """Frontier archive storing interesting states (furthest cells, frozen water, high velocity).
 
-    def __init__(self, max_cells: int = 2048, seed: int = 0) -> None:
+    Action prefixes are stored as compact `bytes` (~1 byte/frame, ~9x smaller than Python list[int]).
+    Eviction strictly drops the lowest `(score, progress_pct)` cell so heavily-sampled frontier cells
+    are never evicted in favor of fresh low-progress cells near spawn.
+    """
+
+    def __init__(self, max_cells: int = 8192, seed: int = 0) -> None:
         self.max_cells = max_cells
         self.cells: dict[tuple[int, int, int, int], ArchiveCell] = {}
         self.rng = random.Random(seed)
@@ -74,7 +79,7 @@ class GoExploreArchive:
         self,
         st: dict[str, Any],
         blob: bytes,
-        action_prefix: list[int],
+        action_prefix: bytes | bytearray | list[int],
         dist_px: float,
         progress_pct: float,
         interesting: bool = False,
@@ -84,7 +89,7 @@ class GoExploreArchive:
         if existing is not None:
             if len(action_prefix) < len(existing.action_prefix):
                 existing.blob = blob
-                existing.action_prefix = list(action_prefix)
+                existing.action_prefix = bytes(action_prefix)
                 existing.best_dist_px = min(existing.best_dist_px, dist_px)
                 existing.progress_pct = max(existing.progress_pct, progress_pct)
                 existing.state = _compact_state(st)
@@ -96,7 +101,7 @@ class GoExploreArchive:
         self.cells[key] = ArchiveCell(
             key=key,
             blob=blob,
-            action_prefix=list(action_prefix),
+            action_prefix=bytes(action_prefix),
             best_dist_px=dist_px,
             progress_pct=progress_pct,
             visits=1,
@@ -104,10 +109,10 @@ class GoExploreArchive:
             state=_compact_state(st),
         )
         if len(self.cells) > self.max_cells:
-            # Drop lowest-priority / most-visited cell
+            # Never divide by visits — keep high-progress frontier cells alive!
             worst_key = min(
                 self.cells,
-                key=lambda k: self.cells[k].score / math.sqrt(self.cells[k].visits),
+                key=lambda k: (self.cells[k].score, self.cells[k].progress_pct),
             )
             self.cells.pop(worst_key, None)
         return True
@@ -121,14 +126,14 @@ class GoExploreArchive:
         chosen.visits += 1
         return chosen
 
-    def export_state(self, max_save: int = 1024) -> list[dict[str, Any]]:
-        """Serialize top archive cells for seamless checkpoint resume."""
-        items = sorted(self.cells.values(), key=lambda c: c.score, reverse=True)[:max_save]
+    def export_state(self, max_save: int = 2048) -> list[dict[str, Any]]:
+        """Serialize top archive cells with compact `bytes` action prefixes."""
+        items = sorted(self.cells.values(), key=lambda c: (c.score, c.progress_pct), reverse=True)[:max_save]
         return [
             {
                 "key": c.key,
                 "blob": c.blob,
-                "action_prefix": list(c.action_prefix),
+                "action_prefix": c.action_prefix,
                 "best_dist_px": float(c.best_dist_px),
                 "progress_pct": float(c.progress_pct),
                 "visits": int(c.visits),
@@ -139,14 +144,14 @@ class GoExploreArchive:
         ]
 
     def load_state(self, items: list[dict[str, Any]]) -> None:
-        """Restore archive cells saved inside a checkpoint."""
+        """Restore archive cells saved inside a checkpoint (supports bytes or legacy list[int])."""
         self.cells.clear()
         for d in items[: self.max_cells]:
             key = tuple(int(v) for v in d["key"])
             self.cells[key] = ArchiveCell(
                 key=key,  # type: ignore[arg-type]
                 blob=bytes(d["blob"]),
-                action_prefix=[int(a) for a in d["action_prefix"]],
+                action_prefix=bytes(d["action_prefix"]),
                 best_dist_px=float(d["best_dist_px"]),
                 progress_pct=float(d["progress_pct"]),
                 visits=max(1, int(d.get("visits", 1))),
@@ -172,12 +177,13 @@ class GodotVecEnv:
         self.agents_per_worker = max(1, int(agents_per_worker))
         self.num_envs = self.num_workers * self.agents_per_worker
         self.max_episode_frames = max_episode_frames
+        self.frontier_budget_frames = min(max_episode_frames, 1800)
         self.frontier_prob = frontier_prob
         self.action_repeat = max(1, int(action_repeat))
         self.level_map = level_map or LevelMap()
         self.rng = random.Random(seed)
 
-        self.archive = GoExploreArchive(max_cells=2048, seed=seed)
+        self.archive = GoExploreArchive(max_cells=8192, seed=seed)
         self.visit_counts: dict[tuple[int, int, int, int], int] = {}
 
         # Launch workers in parallel for fast startup
@@ -188,15 +194,17 @@ class GodotVecEnv:
         ]
         self.workers: list[GodotWorker] = [f.result() for f in futs]
 
-        # Per-env episode tracking
-        self.ep_actions: list[list[int]] = [[] for _ in range(self.num_envs)]
+        # Per-env episode tracking (compact bytearrays for action histories)
+        self.ep_actions: list[bytearray] = [bytearray() for _ in range(self.num_envs)]
         self.ep_best_dist: np.ndarray = np.full(self.num_envs, self.level_map.spawn_dist_px, dtype=np.float32)
         self.ep_best_prog: np.ndarray = np.zeros(self.num_envs, dtype=np.float32)
         self.ep_frames: np.ndarray = np.zeros(self.num_envs, dtype=np.int32)
+        self.ep_steps_since_reset: np.ndarray = np.zeros(self.num_envs, dtype=np.int32)
         self.ep_from_frontier: np.ndarray = np.zeros(self.num_envs, dtype=bool)
         self.ep_max_speed: np.ndarray = np.zeros(self.num_envs, dtype=np.float32)
         self.ep_had_anomaly_hint: list[bool] = [False] * self.num_envs
         self.global_best_dist: float = self.level_map.spawn_dist_px
+        self.respawn_count: int = 0
 
         # Reward weights
         self.w_prog = 0.05
@@ -208,18 +216,50 @@ class GodotVecEnv:
     def _split_idx(self, env_idx: int) -> tuple[int, int]:
         return divmod(env_idx, self.agents_per_worker)
 
+    def _clear_env_slot(self, env_i: int) -> None:
+        self.ep_actions[env_i].clear()
+        self.ep_best_dist[env_i] = self.level_map.spawn_dist_px
+        self.ep_best_prog[env_i] = 0.0
+        self.ep_frames[env_i] = 0
+        self.ep_steps_since_reset[env_i] = 0
+        self.ep_from_frontier[env_i] = False
+        self.ep_max_speed[env_i] = 0.0
+        self.ep_had_anomaly_hint[env_i] = False
+
+    def _respawn_worker(self, wid: int) -> list[dict[str, Any]]:
+        """Replace a hung/disconnected Godot worker and cleanly reset its agent slots."""
+        self.respawn_count += 1
+        old = self.workers[wid]
+        try:
+            old.close()
+        except Exception:
+            pass
+        new_w = GodotWorker(self.agents_per_worker, wid)
+        self.workers[wid] = new_w
+        r_states = new_w.reset(None)
+        base = wid * self.agents_per_worker
+        for aid in range(self.agents_per_worker):
+            self._clear_env_slot(base + aid)
+        return r_states
+
+    def _safe_step_worker(self, wid: int, act_bytes: bytes, rep: int) -> list[dict[str, Any]]:
+        try:
+            return self.workers[wid].step(act_bytes, rep)
+        except (TimeoutError, ConnectionError, OSError):
+            return self._respawn_worker(wid)
+
     def reset_all(self) -> np.ndarray:
-        futs = [self._executor.submit(w.reset, None) for w in self.workers]
+        def _reset_one(wid: int) -> list[dict[str, Any]]:
+            try:
+                return self.workers[wid].reset(None)
+            except (TimeoutError, ConnectionError, OSError):
+                return self._respawn_worker(wid)
+
+        futs = [self._executor.submit(_reset_one, wid) for wid in range(self.num_workers)]
         worker_states = [f.result() for f in futs]
         states = [s for ws in worker_states for s in ws]
         for i in range(self.num_envs):
-            self.ep_actions[i] = []
-            self.ep_best_dist[i] = self.level_map.spawn_dist_px
-            self.ep_best_prog[i] = 0.0
-            self.ep_frames[i] = 0
-            self.ep_from_frontier[i] = False
-            self.ep_max_speed[i] = 0.0
-            self.ep_had_anomaly_hint[i] = False
+            self._clear_env_slot(i)
         return self.level_map.build_observations(states)
 
     def step(
@@ -235,7 +275,12 @@ class GodotVecEnv:
             for wid in range(self.num_workers)
         ]
         futs = [
-            self._executor.submit(self.workers[wid].step, bytes(int(a) & 7 for a in chunks[wid]), rep)
+            self._executor.submit(
+                self._safe_step_worker,
+                wid,
+                bytes(int(a) & 7 for a in chunks[wid]),
+                rep,
+            )
             for wid in range(self.num_workers)
         ]
         worker_states = [f.result() for f in futs]
@@ -254,6 +299,7 @@ class GodotVecEnv:
             delta_frames = max(0, cur_frame - prev_frame)
             if delta_frames > 0:
                 self.ep_actions[i].extend([act] * delta_frames)
+                self.ep_steps_since_reset[i] += delta_frames
             self.ep_frames[i] = cur_frame
 
             dpx, _, _ = self.level_map.query_dist_and_grad(st["x"], st["y"])
@@ -294,7 +340,7 @@ class GodotVecEnv:
             if not st["completed"] and (
                 ckey not in self.archive.cells or interesting
             ):
-                if len(self.ep_actions[i]) <= self.max_episode_frames:
+                if len(self.ep_actions[i]) <= self.max_episode_frames * 2:
                     if len(snap_candidates) < 6 and (interesting or cnt == 1):
                         snap_candidates.append((i, st, dpx, prog, interesting))
 
@@ -306,13 +352,17 @@ class GodotVecEnv:
 
             rewards[i] = rew
 
-            timeout = self.ep_frames[i] >= self.max_episode_frames
+            if self.ep_from_frontier[i]:
+                timeout = self.ep_steps_since_reset[i] >= self.frontier_budget_frames
+            else:
+                timeout = self.ep_frames[i] >= self.max_episode_frames
+
             if completed or timeout:
                 dones[i] = True
                 finished_episodes.append(
                     {
                         "env_idx": i,
-                        "actions": list(self.ep_actions[i]),
+                        "actions": bytes(self.ep_actions[i]),
                         "completed": completed,
                         "frames": int(self.ep_frames[i]),
                         "max_progress_pct": float(self.ep_best_prog[i]),
@@ -332,13 +382,20 @@ class GodotVecEnv:
             try:
                 blob = self.workers[wid].snapshot(aid)
                 self.archive.maybe_add(st, blob, self.ep_actions[env_i], dpx, prog, interesting)
+            except (TimeoutError, ConnectionError, OSError):
+                r_states = self._respawn_worker(wid)
+                base = wid * self.agents_per_worker
+                for r_aid in range(self.agents_per_worker):
+                    states[base + r_aid] = r_states[r_aid]
+                to_reset_by_worker.pop(wid, None)
             except Exception:
                 pass
 
-        # Reset finished envs (~70% spawn, ~30% sampled Go-Explore frontier)
+        # Reset finished envs (~(1-frontier_prob) spawn, ~frontier_prob sampled Go-Explore frontier)
         if to_reset_by_worker:
             for wid, aids in to_reset_by_worker.items():
                 spawn_aids: list[int] = []
+                worker_died = False
                 for aid in aids:
                     env_i = wid * self.agents_per_worker + aid
                     use_frontier = (
@@ -348,42 +405,55 @@ class GodotVecEnv:
                     )
                     if use_frontier:
                         cell = self.archive.sample()
-                        if cell is not None and self.workers[wid].restore(aid, cell.blob):
-                            self.ep_actions[env_i] = list(cell.action_prefix)
-                            self.ep_frames[env_i] = len(cell.action_prefix)
-                            self.ep_best_dist[env_i] = cell.best_dist_px
-                            self.ep_best_prog[env_i] = cell.progress_pct
-                            self.ep_from_frontier[env_i] = True
-                            self.ep_max_speed[env_i] = 0.0
-                            self.ep_had_anomaly_hint[env_i] = False
-                            if cell.state:
-                                restored_st = _compact_state(cell.state)
-                                restored_st["frame"] = len(cell.action_prefix)
-                                restored_st["completed"] = False
-                                restored_st["just_completed"] = False
-                                states[env_i] = restored_st
-                            continue
+                        if cell is not None:
+                            try:
+                                ok = self.workers[wid].restore(aid, cell.blob)
+                            except (TimeoutError, ConnectionError, OSError):
+                                r_states = self._respawn_worker(wid)
+                                base = wid * self.agents_per_worker
+                                for r_aid in range(self.agents_per_worker):
+                                    states[base + r_aid] = r_states[r_aid]
+                                worker_died = True
+                                break
+                            if ok:
+                                self.ep_actions[env_i] = bytearray(cell.action_prefix)
+                                self.ep_frames[env_i] = len(cell.action_prefix)
+                                self.ep_steps_since_reset[env_i] = 0
+                                self.ep_best_dist[env_i] = cell.best_dist_px
+                                self.ep_best_prog[env_i] = cell.progress_pct
+                                self.ep_from_frontier[env_i] = True
+                                self.ep_max_speed[env_i] = 0.0
+                                self.ep_had_anomaly_hint[env_i] = False
+                                if cell.state:
+                                    restored_st = _compact_state(cell.state)
+                                    restored_st["frame"] = len(cell.action_prefix)
+                                    restored_st["completed"] = False
+                                    restored_st["just_completed"] = False
+                                    states[env_i] = restored_st
+                                continue
                     spawn_aids.append(aid)
 
+                if worker_died:
+                    continue
+
                 if spawn_aids:
-                    r_states = self.workers[wid].reset(spawn_aids)
+                    try:
+                        r_states = self.workers[wid].reset(spawn_aids)
+                    except (TimeoutError, ConnectionError, OSError):
+                        r_states = self._respawn_worker(wid)
+                        base = wid * self.agents_per_worker
+                        for r_aid in range(self.agents_per_worker):
+                            states[base + r_aid] = r_states[r_aid]
+                        continue
                     for aid in spawn_aids:
                         env_i = wid * self.agents_per_worker + aid
-                        self.ep_actions[env_i] = []
-                        self.ep_best_dist[env_i] = self.level_map.spawn_dist_px
-                        self.ep_best_prog[env_i] = 0.0
-                        self.ep_frames[env_i] = 0
-                        self.ep_from_frontier[env_i] = False
-                        self.ep_max_speed[env_i] = 0.0
-                        self.ep_had_anomaly_hint[env_i] = False
-                    # Replace returned state entries for spawn resets
-                    for aid in spawn_aids:
-                        states[wid * self.agents_per_worker + aid] = r_states[aid]
+                        self._clear_env_slot(env_i)
+                        states[env_i] = r_states[aid]
 
         obs = self.level_map.build_observations(states)
         return obs, rewards, dones, finished_episodes
 
-    def export_resume_state(self, max_archive_cells: int = 1024, max_visit_entries: int = 100_000) -> dict[str, Any]:
+    def export_resume_state(self, max_archive_cells: int = 2048, max_visit_entries: int = 100_000) -> dict[str, Any]:
         """Export Go-Explore archive + visitation counts for seamless checkpoint resume."""
         vc = self.visit_counts
         if len(vc) > max_visit_entries:
@@ -409,12 +479,12 @@ class GodotVecEnv:
             self.global_best_dist = min(float(self.global_best_dist), float(state["global_best_dist"]))
 
     def trim_memory(self) -> None:
-        if len(self.archive.cells) > 1024:
+        if len(self.archive.cells) > 4096:
             sorted_cells = sorted(
                 self.archive.cells.items(),
-                key=lambda kv: kv[1].score,
+                key=lambda kv: (kv[1].score, kv[1].progress_pct),
                 reverse=True,
-            )[:1024]
+            )[:4096]
             self.archive.cells = dict(sorted_cells)
         if len(self.visit_counts) > 200_000:
             self.visit_counts = {k: v for k, v in self.visit_counts.items() if v >= 2}

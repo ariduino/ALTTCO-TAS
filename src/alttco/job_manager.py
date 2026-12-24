@@ -60,7 +60,13 @@ class JobManager:
     def get_active_job(self) -> dict[str, Any] | None:
         with self._lock:
             j = self._active_job_locked()
-            return dict(j) if j else None
+            if j is None:
+                return None
+            d = dict(j)
+            d["elapsed_s"] = round(
+                (d["ended_at"] if d["ended_at"] is not None else time.time()) - d["created_at"], 1
+            )
+            return d
 
     def list_jobs(self, limit: int = 30) -> list[dict[str, Any]]:
         with self._lock:

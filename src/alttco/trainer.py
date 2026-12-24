@@ -256,6 +256,7 @@ def train_stage1(
         tmp.replace(path)
 
     completions_total = 0
+    last_anomaly_curate_iter = -10**9
     curate_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     pending_curation_futs: list[concurrent.futures.Future] = []
 
@@ -428,7 +429,7 @@ def train_stage1(
                 # Reap any completed background curation jobs without stalling the 14 workers
                 curated_count = _reap_curation(wait_all=False)
 
-                # Submit completions, new PBs, anomaly hints, and periodic milestones asynchronously
+                # Submit completions, new PBs, throttled anomaly hints, and periodic milestones asynchronously
                 if finished_this_iter:
                     candidates = sorted(
                         finished_this_iter,
@@ -437,17 +438,29 @@ def train_stage1(
                     to_check: list[tuple[dict[str, Any], list[str]]] = []
                     best_ep = candidates[0]
                     is_milestone = (iteration % max(1, curate_every_iters) == 0)
-                    is_high_prio = (
+                    is_pb_or_win = (
                         best_ep["completed"]
                         or best_ep["max_progress_pct"] > best_progress + 0.5
-                        or best_ep["anomaly_hint"]
+                    )
+                    can_check_anomaly = (
+                        len(pending_curation_futs) == 0
+                        and (iteration - last_anomaly_curate_iter) >= 10
                     )
                     extra = ["milestone"] if is_milestone else []
-                    if is_high_prio or (is_milestone and len(pending_curation_futs) < 2):
+                    if is_pb_or_win or (is_milestone and len(pending_curation_futs) < 2):
                         to_check.append((best_ep, extra))
+                    elif best_ep["anomaly_hint"] and can_check_anomaly:
+                        to_check.append((best_ep, extra))
+                        last_anomaly_curate_iter = iteration
                     for ep in candidates[1:]:
-                        if ep["completed"] or ep["anomaly_hint"]:
+                        if ep["completed"]:
                             to_check.append((ep, []))
+                            if len(to_check) >= 2:
+                                break
+                        elif ep["anomaly_hint"] and can_check_anomaly:
+                            to_check.append((ep, []))
+                            last_anomaly_curate_iter = iteration
+                            can_check_anomaly = False
                             if len(to_check) >= 2:
                                 break
 
@@ -455,14 +468,14 @@ def train_stage1(
                         pending_curation_futs.append(
                             curate_exec.submit(
                                 curator.evaluate_and_curate,
-                                list(ep["actions"]),
+                                bytes(ep["actions"]),
                                 iteration,
                                 "train",
                                 extra,
                                 "",
                                 False,
                                 True,
-                                episode_max_frames,
+                                0,
                             )
                         )
 
@@ -566,13 +579,13 @@ def train_stage1(
             final_actions = last_best_ep["actions"] if last_best_ep else env.ep_actions[0]
             if final_actions:
                 curator.evaluate_and_curate(
-                    final_actions,
+                    bytes(final_actions),
                     iteration=iteration,
                     source="train",
                     extra_tags=["final_run"],
                     label=f"Final Run (it {iteration})",
                     force_save=True,
-                    max_verify_frames=episode_max_frames,
+                    max_verify_frames=0,
                 )
             _save_ckpt(CHECKPOINTS_DIR / "latest.pt", env)
     finally:

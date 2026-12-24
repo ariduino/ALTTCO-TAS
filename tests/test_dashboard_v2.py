@@ -283,23 +283,49 @@ def test_env_action_alignment_and_resume_persistence():
             for i in range(4):
                 assert len(env.ep_actions[i]) == int(env.ep_frames[i])
 
-        # Verify archive stores compact state dict & exports/imports cleanly
+        # Verify archive stores compact bytes prefix + state dict & exports/imports cleanly
         assert len(env.archive.cells) > 0
         any_cell = next(iter(env.archive.cells.values()))
+        assert isinstance(any_cell.action_prefix, bytes)
+        assert isinstance(env.ep_actions[0], bytearray)
         assert "x" in any_cell.state and "y" in any_cell.state
+
+        from alttco.replay import rle_decode, rle_encode
+        assert rle_decode(rle_encode(any_cell.action_prefix)) == list(any_cell.action_prefix)
 
         saved = env.export_resume_state()
         assert len(saved["archive"]) == len(env.archive.cells)
+        assert isinstance(saved["archive"][0]["action_prefix"], bytes)
         assert len(saved["visit_counts"]) > 0
 
-        # Clear and restore
+        # Clear and restore (also test legacy list[int] backwards-compat)
         n_arch = len(env.archive.cells)
         n_vc = len(env.visit_counts)
+        legacy_saved = {
+            **saved,
+            "archive": [
+                {**d, "action_prefix": list(d["action_prefix"])} for d in saved["archive"]
+            ],
+        }
         env.archive.cells.clear()
         env.visit_counts.clear()
-        env.load_resume_state(saved)
+        env.load_resume_state(legacy_saved)
         assert len(env.archive.cells) == n_arch
         assert len(env.visit_counts) == n_vc
+        assert isinstance(next(iter(env.archive.cells.values())).action_prefix, bytes)
+
+        # Verify Go-Explore eviction NEVER drops a heavily-visited high-progress cell
+        from alttco.env import GoExploreArchive
+        arch = GoExploreArchive(max_cells=2, seed=0)
+        high_st = {"x": 100.0, "y": -400.0, "vx": 0.0, "vy": 0.0, "is_frozen": False, "active_tiles": {}}
+        mid_st = {"x": 20.0, "y": -200.0, "vx": 0.0, "vy": 0.0, "is_frozen": False, "active_tiles": {}}
+        low_st = {"x": 0.0, "y": 0.0, "vx": 0.0, "vy": 0.0, "is_frozen": False, "active_tiles": {}}
+        arch.maybe_add(high_st, b"h", bytes([2, 6]), 2500.0, 15.5)
+        arch.cells[arch.cell_key(high_st)].visits = 500
+        arch.maybe_add(mid_st, b"m", bytes([2]), 2800.0, 8.0)
+        arch.maybe_add(low_st, b"l", bytes([0]), 3100.0, 1.0)
+        assert arch.cell_key(high_st) in arch.cells
+        assert arch.cell_key(low_st) not in arch.cells
 
         # Verify RunningMeanStd round-trip
         rms = RunningMeanStd()
@@ -308,6 +334,10 @@ def test_env_action_alignment_and_resume_persistence():
         rms2.load_state_dict(rms.state_dict())
         assert math.isclose(float(rms.std()), float(rms2.std()), rel_tol=1e-9)
         assert math.isclose(float(rms.mean), float(rms2.mean), rel_tol=1e-9)
+
+        # Verify job_manager.get_active_job includes numeric elapsed_s
+        from alttco.job_manager import job_manager
+        assert job_manager.get_active_job() is None or isinstance(job_manager.get_active_job()["elapsed_s"], (int, float))
 
         # Verify latest checkpoint saved by trainer contains rnd_rms + env_state
         ckpt_path = CHECKPOINTS_DIR / "latest.pt"
