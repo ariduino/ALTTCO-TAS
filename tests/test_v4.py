@@ -231,7 +231,7 @@ def test_dashboard_v4_cpu_chart_and_v3_resume_compat():
     assert client.get("/api/health").json()["version"] == "4.0.0"
 
     html = client.get("/").text
-    for marker in ("ALTTCO TAS Control Center v4", "svgChartCpu", "legCpu", "topCoresInput", "topCoresApply"):
+    for marker in ("ALTTCO TAS Control Center v4", "svgChartEntropy", "svgChartCpu", "svgChartRam", "legCpu", "legRam", "topCoresInput", "topCoresApply"):
         assert marker in html
 
     # Resume read-only from live v3 checkpoints/latest.pt and confirm archive preserved + live untouched

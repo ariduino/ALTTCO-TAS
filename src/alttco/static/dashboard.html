@@ -182,12 +182,6 @@
     text-align: center;
     font-variant-numeric: tabular-nums;
   }
-  .svg-chart-full {
-    margin-top: 2px;
-  }
-  .svg-chart-full .svg-chart-wrap {
-    height: 138px;
-  }
 
   /* Navigation Tabs */
   .tabs {
@@ -357,7 +351,7 @@
   }
   .svg-chart-wrap {
     width: 100%;
-    height: 152px;
+    height: 144px;
     position: relative;
   }
   .svg-chart-wrap svg {
@@ -686,18 +680,25 @@
           </div>
           <div class="svg-chart-card">
             <div class="svg-chart-head">
-              <span>Entropy &amp; Job RAM</span>
-              <span class="svg-chart-legend" id="legEntRam"></span>
+              <span>Policy Entropy</span>
+              <span class="svg-chart-legend" id="legEntropy"></span>
             </div>
-            <div class="svg-chart-wrap" id="svgChartEntRam"></div>
+            <div class="svg-chart-wrap" id="svgChartEntropy"></div>
           </div>
-        </div>
-        <div class="svg-chart-card svg-chart-full">
-          <div class="svg-chart-head">
-            <span>CPU Usage (Job Cores, Target Workers &amp; Host %)</span>
-            <span class="svg-chart-legend" id="legCpu"></span>
+          <div class="svg-chart-card">
+            <div class="svg-chart-head">
+              <span>CPU Usage</span>
+              <span class="svg-chart-legend" id="legCpu"></span>
+            </div>
+            <div class="svg-chart-wrap" id="svgChartCpu"></div>
           </div>
-          <div class="svg-chart-wrap" id="svgChartCpu"></div>
+          <div class="svg-chart-card">
+            <div class="svg-chart-head">
+              <span>Job RAM</span>
+              <span class="svg-chart-legend" id="legRam"></span>
+            </div>
+            <div class="svg-chart-wrap" id="svgChartRam"></div>
+          </div>
         </div>
       </div>
 
@@ -1559,11 +1560,10 @@ function renderAllCharts(pts) {
       { label: 'Cells', color: '#a78bfa', width: 1.9, area: true, get: p => p.archive_cells ?? 0, fmt: v => Math.round(v).toLocaleString() },
     ],
   });
-  renderSvgChart('svgChartEntRam', 'legEntRam', pts, {
-    leftMin: 0, leftDp: 2, rightMin: 0, rightFmt: v => `${v.toFixed(1)}G`,
+  renderSvgChart('svgChartEntropy', 'legEntropy', pts, {
+    leftMin: 0, leftDp: 2,
     series: [
-      { label: 'Entropy', color: '#f472b6', axis: 'left', width: 1.8, get: p => p.entropy ?? 0, fmt: v => v.toFixed(3) },
-      { label: 'RAM', color: '#38bdf8', axis: 'right', width: 1.6, dash: '4,2', get: p => p.rss_gb ?? 0, fmt: v => v.toFixed(2) + ' GB' },
+      { label: 'Entropy', color: '#f472b6', axis: 'left', width: 1.9, area: true, get: p => p.entropy ?? 0, fmt: v => v.toFixed(3) },
     ],
   });
   const maxCores = window._cpuCount || 15;
@@ -1571,9 +1571,15 @@ function renderAllCharts(pts) {
     leftMin: 0, leftMax: maxCores, leftFmt: v => `${v.toFixed(0)}c`,
     rightMin: 0, rightMax: 100, rightFmt: v => `${Math.round(v)}%`, rightColor: '#34d399',
     series: [
-      { label: 'Job Cores', color: '#38bdf8', axis: 'left', width: 2.0, area: true, get: p => p.job_cpu_cores ?? null, fmt: v => v.toFixed(2) + 'c' },
-      { label: 'Workers', color: '#fbbf24', axis: 'left', width: 1.5, dash: '4,3', get: p => p.workers ?? null, fmt: v => `${Math.round(v)}w` },
-      { label: 'Host CPU', color: '#34d399', axis: 'right', width: 1.4, dash: '2,2', get: p => p.host_cpu_pct ?? null, fmt: v => v.toFixed(0) + '%' },
+      { label: 'Job', color: '#38bdf8', axis: 'left', width: 1.9, area: true, get: p => p.job_cpu_cores ?? null, fmt: v => v.toFixed(1) + 'c' },
+      { label: 'Wrk', color: '#fbbf24', axis: 'left', width: 1.5, dash: '4,3', get: p => p.workers ?? null, fmt: v => `${Math.round(v)}w` },
+      { label: 'Host', color: '#34d399', axis: 'right', width: 1.3, dash: '2,2', get: p => p.host_cpu_pct ?? null, fmt: v => v.toFixed(0) + '%' },
+    ],
+  });
+  renderSvgChart('svgChartRam', 'legRam', pts, {
+    leftMin: 0, leftFmt: v => `${v.toFixed(1)}G`,
+    series: [
+      { label: 'RAM', color: '#38bdf8', axis: 'left', width: 1.9, area: true, get: p => p.rss_gb ?? 0, fmt: v => v.toFixed(2) + ' GB' },
     ],
   });
 }
