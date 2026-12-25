@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from .config import PHYSICS_HZ
+from .config import CPU_COUNT, PHYSICS_HZ
 from .ipc import GodotWorker
 from .level_inspector import LevelMap
 
@@ -153,6 +153,39 @@ class GoExploreArchive:
             self.cells.pop(k, None)
         return len(to_drop)
 
+    @staticmethod
+    def _diversified_top(items: list[ArchiveCell], k: int) -> list[ArchiveCell]:
+        """Select up to k leading-edge cells with at most 2 per 32x32px spatial region."""
+        ranked = sorted(
+            items,
+            key=lambda c: (
+                c.progress_pct,
+                1 if c.state.get("on_floor") else 0,
+                0 if c.state.get("is_frozen") else 1,
+                c.score,
+                -len(c.action_prefix),
+            ),
+            reverse=True,
+        )
+        pool: list[ArchiveCell] = []
+        region_counts: dict[tuple[int, int], int] = {}
+        for c in ranked:
+            reg = (c.key[0] // 2, c.key[1] // 2)
+            rc = region_counts.get(reg, 0)
+            if rc < 2:
+                pool.append(c)
+                region_counts[reg] = rc + 1
+                if len(pool) >= k:
+                    break
+        if len(pool) < k:
+            seen = {c.key for c in pool}
+            for c in ranked:
+                if c.key not in seen:
+                    pool.append(c)
+                    if len(pool) >= k:
+                        break
+        return pool
+
     def sample(self, best_completion_frames: int | None = None) -> ArchiveCell | None:
         if not self.cells:
             return None
@@ -178,35 +211,21 @@ class GoExploreArchive:
                 chosen.visits += 1
                 return chosen
 
-        # Pre-completion Frontier Mode: spatially diversified leading-edge top-40 platforms
-        if len(items) > 40 and self.rng.random() < 0.65:
-            ranked = sorted(
-                items,
-                key=lambda c: (
-                    c.progress_pct,
-                    1 if c.state.get("on_floor") else 0,
-                    c.score,
-                    -len(c.action_prefix),
-                ),
-                reverse=True,
-            )
-            pool: list[ArchiveCell] = []
-            region_counts: dict[tuple[int, int], int] = {}
-            for c in ranked:
-                reg = (c.key[0] // 2, c.key[1] // 2)
-                rc = region_counts.get(reg, 0)
-                if rc < 2:
-                    pool.append(c)
-                    region_counts[reg] = rc + 1
-                    if len(pool) >= 40:
-                        break
-            if len(pool) < 40:
-                seen = {c.key for c in pool}
-                for c in ranked:
-                    if c.key not in seen:
-                        pool.append(c)
-                        if len(pool) >= 40:
-                            break
+        # Pre-completion Grounded-First Split Frontier Mode:
+        #   50% top-30 strictly grounded (on_floor=True) frontier platforms
+        #   20% top-20 overall frontier (includes aerial/spring/frozen-water states)
+        #   30% broad archive exploration
+        r = self.rng.random()
+        grounded = [c for c in items if c.state.get("on_floor")]
+        if r < 0.50 and grounded:
+            pool = self._diversified_top(grounded, min(30, len(grounded)))
+            weights = [
+                max(0.05, (1.35 if not c.state.get("is_frozen") else 0.75) / math.sqrt(c.visits))
+                for c in pool
+            ]
+            chosen = self.rng.choices(pool, weights=weights, k=1)[0]
+        elif r < 0.70 and len(items) > 20:
+            pool = self._diversified_top(items, 20)
             weights = [
                 max(0.05, (2.2 if c.state.get("on_floor") else 0.65) / math.sqrt(c.visits))
                 for c in pool
@@ -285,14 +304,23 @@ class GoExploreArchive:
     def export_state(self, max_save: int = 2048) -> list[dict[str, Any]]:
         """Serialize top archive cells with compact `bytes` action prefixes.
 
-        Always preserves the top min(256, max_save) leading-edge cells by
-        (progress_pct, score) and fills the remainder by (score, progress_pct).
+        Reserves leading-edge grounded (`on_floor=True`) cells first so mid-air cells
+        never crowd grounded platforms out of checkpoints, then top overall frontier,
+        then fills the remainder by (score, progress_pct).
         """
         values = list(self.cells.values())
-        lead_k = min(256, max_save, len(values))
-        lead = sorted(values, key=lambda c: (c.progress_pct, c.score), reverse=True)[:lead_k]
-        seen = {c.key for c in lead}
-        rem = max(0, max_save - len(lead))
+        grounded = [c for c in values if c.state.get("on_floor")]
+        lead_gnd_k = min(192, max_save // 2, len(grounded))
+        lead_gnd = sorted(grounded, key=lambda c: (c.progress_pct, c.score), reverse=True)[:lead_gnd_k]
+        seen = {c.key for c in lead_gnd}
+        lead_all_k = min(128, max(0, max_save - len(lead_gnd)))
+        lead_all = sorted(
+            (c for c in values if c.key not in seen),
+            key=lambda c: (c.progress_pct, c.score),
+            reverse=True,
+        )[:lead_all_k]
+        seen.update(c.key for c in lead_all)
+        rem = max(0, max_save - len(lead_gnd) - len(lead_all))
         rest = (
             sorted(
                 (c for c in values if c.key not in seen),
@@ -302,7 +330,7 @@ class GoExploreArchive:
             if rem > 0
             else []
         )
-        items = lead + rest
+        items = lead_gnd + lead_all + rest
         return [
             {
                 "key": c.key,
@@ -487,6 +515,114 @@ class GodotVecEnv:
         for i in range(self.num_envs):
             self._clear_env_slot(i)
         return self.level_map.build_observations(states)
+
+    def resize_workers(
+        self,
+        new_num_workers: int,
+        current_obs: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Dynamically scale Godot worker count up or down mid-training with zero lost archive/state."""
+        target = max(1, min(int(new_num_workers), CPU_COUNT))
+        if target == self.num_workers:
+            return current_obs if current_obs is not None else self.reset_all()
+
+        old_workers = self.num_workers
+        new_n_envs = target * self.agents_per_worker
+
+        if target < old_workers:
+            # Scale down: gracefully close excess workers and slice tracking arrays
+            for w in self.workers[target:]:
+                try:
+                    w.close()
+                except Exception:
+                    pass
+            self.workers = self.workers[:target]
+            self._executor.shutdown(wait=False)
+            self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=target)
+
+            self.ep_actions = self.ep_actions[:new_n_envs]
+            self.ep_best_dist = self.ep_best_dist[:new_n_envs].copy()
+            self.ep_best_prog = self.ep_best_prog[:new_n_envs].copy()
+            self.ep_frames = self.ep_frames[:new_n_envs].copy()
+            self.ep_steps_since_reset = self.ep_steps_since_reset[:new_n_envs].copy()
+            self.ep_frames_since_progress = self.ep_frames_since_progress[:new_n_envs].copy()
+            self.ep_from_frontier = self.ep_from_frontier[:new_n_envs].copy()
+            self.ep_max_speed = self.ep_max_speed[:new_n_envs].copy()
+            self.ep_had_anomaly_hint = self.ep_had_anomaly_hint[:new_n_envs]
+            self.num_workers = target
+            self.num_envs = new_n_envs
+            if current_obs is not None and len(current_obs) >= new_n_envs:
+                return current_obs[:new_n_envs].copy()
+            return self.reset_all()
+
+        # Scale up: spawn additional workers in parallel and append their slots
+        delta_workers = target - old_workers
+        delta_envs = delta_workers * self.agents_per_worker
+        self._executor.shutdown(wait=False)
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=target)
+
+        futs = [
+            self._executor.submit(GodotWorker, self.agents_per_worker, wid)
+            for wid in range(old_workers, target)
+        ]
+        spawned: list[GodotWorker] = [f.result() for f in futs]
+        self.workers.extend(spawned)
+
+        self.ep_actions.extend(bytearray() for _ in range(delta_envs))
+        self.ep_best_dist = np.concatenate(
+            [self.ep_best_dist, np.full(delta_envs, self.level_map.spawn_dist_px, dtype=np.float32)]
+        )
+        self.ep_best_prog = np.concatenate([self.ep_best_prog, np.zeros(delta_envs, dtype=np.float32)])
+        self.ep_frames = np.concatenate([self.ep_frames, np.zeros(delta_envs, dtype=np.int32)])
+        self.ep_steps_since_reset = np.concatenate(
+            [self.ep_steps_since_reset, np.zeros(delta_envs, dtype=np.int32)]
+        )
+        self.ep_frames_since_progress = np.concatenate(
+            [self.ep_frames_since_progress, np.zeros(delta_envs, dtype=np.int32)]
+        )
+        self.ep_from_frontier = np.concatenate([self.ep_from_frontier, np.zeros(delta_envs, dtype=bool)])
+        self.ep_max_speed = np.concatenate([self.ep_max_speed, np.zeros(delta_envs, dtype=np.float32)])
+        self.ep_had_anomaly_hint.extend([False] * delta_envs)
+        self.num_workers = target
+        self.num_envs = new_n_envs
+
+        # Reset newly spawned workers and optionally seed frontier_prob of them onto Go-Explore frontier
+        rfuts = [self._executor.submit(self.workers[wid].reset, None) for wid in range(old_workers, target)]
+        new_states: list[dict[str, Any]] = []
+        for offset_w, fut in enumerate(rfuts):
+            wid = old_workers + offset_w
+            w_states = fut.result()
+            for aid, st in enumerate(w_states):
+                env_i = wid * self.agents_per_worker + aid
+                self._clear_env_slot(env_i)
+                use_frontier = (
+                    self.frontier_prob > 0.0
+                    and len(self.archive.cells) >= 4
+                    and self.rng.random() < self.frontier_prob
+                )
+                if use_frontier:
+                    cell = self.archive.sample(best_completion_frames=self.best_completion_frames)
+                    if cell is not None:
+                        try:
+                            if self.workers[wid].restore(aid, cell.blob):
+                                self.ep_actions[env_i] = bytearray(cell.action_prefix)
+                                self.ep_frames[env_i] = len(cell.action_prefix)
+                                self.ep_best_dist[env_i] = cell.best_dist_px
+                                self.ep_best_prog[env_i] = cell.progress_pct
+                                self.ep_from_frontier[env_i] = True
+                                if cell.state:
+                                    st = _compact_state(cell.state)
+                                    st["frame"] = len(cell.action_prefix)
+                                    st["completed"] = False
+                                    st["just_completed"] = False
+                        except Exception:
+                            pass
+                new_states.append(st)
+
+        new_obs = self.level_map.build_observations(new_states)
+        if current_obs is not None and len(current_obs) == old_workers * self.agents_per_worker:
+            return np.concatenate([current_obs, new_obs], axis=0)
+        return self.reset_all()
 
     def step(
         self, actions: np.ndarray

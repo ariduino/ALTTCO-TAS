@@ -154,6 +154,7 @@ class RunCurator:
         self.has_completion: bool = False
         self.seen_route_sigs: set[str] = set()
         self.seen_action_hashes: set[str] = set()
+        self.seen_prog_routes: dict[tuple[float, str], int] = {}
         self._load_existing_stats()
 
     def _load_existing_stats(self) -> None:
@@ -171,7 +172,13 @@ class RunCurator:
                 if cf is not None and (self.best_completion_frames is None or cf < self.best_completion_frames):
                     self.best_completion_frames = int(cf)
             if r.get("route_sig"):
-                self.seen_route_sigs.add(str(r["route_sig"]))
+                rs = str(r["route_sig"])
+                self.seen_route_sigs.add(rs)
+                pr_key = (round(prog, 1), rs)
+                tf = int(r.get("total_frames") or 10**9)
+                prev = self.seen_prog_routes.get(pr_key)
+                if prev is None or tf < prev:
+                    self.seen_prog_routes[pr_key] = tf
 
     def _enforce_caps(self, idx: dict[str, Any]) -> None:
         runs: list[dict[str, Any]] = idx.get("runs", [])
@@ -277,7 +284,23 @@ class RunCurator:
         if not tags and not force_save:
             return None
 
+        # Deduplicate near-identical milestone/anomaly runs during plateaus unless strictly faster or a PB/completion
+        eff_len = (
+            int(res["completion_frames"])
+            if res["completed"] and res["completion_frames"] is not None
+            else len(actions)
+        )
+        pr_key = (round(float(res["max_progress_pct"]), 1), route_sig)
+        is_special = force_save or is_pb_prog or is_first_comp or is_pb_fast or res["completed"] or ("final_run" in tags)
+        if not is_special:
+            prev_best_len = self.seen_prog_routes.get(pr_key)
+            if prev_best_len is not None and eff_len >= prev_best_len:
+                return None
+
         self.seen_action_hashes.add(ah)
+        prev_len = self.seen_prog_routes.get(pr_key)
+        if prev_len is None or eff_len < prev_len:
+            self.seen_prog_routes[pr_key] = eff_len
 
         # Deterministic concise run ID
         primary = (

@@ -30,11 +30,13 @@ from rich.console import Console
 
 from .benchmark import load_recommended_config
 from .config import (
+    CPU_COUNT,
     DEFAULT_MAX_RAM_GB,
     DEFAULT_PRESET,
     OBS_DIM,
     get_archive_points_path,
     get_checkpoints_dir,
+    get_dashboard_config_path,
     get_metrics_path,
     get_runs_dir,
     get_runs_index_path,
@@ -61,6 +63,84 @@ def _resolve_devices(device_mode: str) -> tuple[str, torch.device, torch.device]
     if mode == "mps" and has_mps:
         return "mps", torch.device("mps"), torch.device("mps")
     return "cpu", torch.device("cpu"), torch.device("cpu")
+
+
+class _ProcessCpuTracker:
+    """Tracks cumulative job CPU cores & host CPU % across trainer + child Godot workers."""
+
+    def __init__(self) -> None:
+        self._cache: dict[int, tuple[float, psutil.Process]] = {}
+        psutil.cpu_percent(interval=None)
+        self.sample()  # prime baseline
+
+    def sample(self) -> tuple[float, float, float]:
+        """Return (rss_gb, job_cpu_cores, host_cpu_pct)."""
+        rss_total = 0
+        cpu_cores = 0.0
+        live_pids: set[int] = set()
+        try:
+            my_pid = os.getpid()
+            cached_root = self._cache.get(my_pid)
+            if cached_root is not None:
+                root = cached_root[1]
+            else:
+                root = psutil.Process(my_pid)
+                ct = root.create_time()
+                root.cpu_percent(interval=None)
+                self._cache[my_pid] = (ct, root)
+            all_procs = [root] + root.children(recursive=True)
+            for p in all_procs:
+                try:
+                    pid = p.pid
+                    ct = p.create_time()
+                    live_pids.add(pid)
+                    cached = self._cache.get(pid)
+                    if cached is not None and cached[0] == ct:
+                        handle = cached[1]
+                        cpu_cores += handle.cpu_percent(interval=None) / 100.0
+                    else:
+                        p.cpu_percent(interval=None)
+                        self._cache[pid] = (ct, p)
+                        handle = p
+                    rss_total += handle.memory_info().rss
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+        except Exception:
+            pass
+        for dead in list(self._cache):
+            if dead not in live_pids:
+                self._cache.pop(dead, None)
+        host_pct = float(psutil.cpu_percent(interval=None))
+        return rss_total / (1024.0**3), cpu_cores, host_pct
+
+
+def compute_adaptive_coefs(
+    no_improve_iters: int,
+    last_entropy: float,
+    speedrun_mode: bool,
+) -> tuple[float, float]:
+    """Compute adaptive (ent_coef, rnd_coef) with plateau exploration boost (pre-completion only)."""
+    if speedrun_mode:
+        return 0.004, 0.05
+    plateau_factor = min(1.0, max(0.0, (no_improve_iters - 150) / 300.0))
+    low_ent_boost = min(1.0, max(0.0, (0.68 - last_entropy) / 0.25)) if last_entropy > 0.0 else 0.0
+    boost = max(plateau_factor, low_ent_boost)
+    ent_coef = 0.008 + 0.010 * boost
+    rnd_coef = 0.20 + 0.10 * boost
+    return ent_coef, rnd_coef
+
+
+def _read_live_core_config(cfg_path: Path) -> tuple[float, int, int | None, str | None]:
+    if not cfg_path.exists():
+        return 0.0, 0, None, None
+    try:
+        st_f = cfg_path.stat()
+        d = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cores_val = int(d["cores"]) if d.get("cores") is not None else None
+        preset_val = str(d.get("preset")) if d.get("preset") else None
+        return float(st_f.st_mtime), int(d.get("revision", 0)), cores_val, preset_val
+    except Exception:
+        return 0.0, 0, None, None
 
 
 def _total_rss_gb() -> float:
@@ -468,6 +548,12 @@ def train_stage1(
     rnd_coef = 0.2
     ppo_epochs = 3
     minibatch_size = 512
+    last_iter_entropy = 1.0
+
+    dash_cfg_path = get_dashboard_config_path()
+    last_cfg_mtime, last_cfg_rev, _, _ = _read_live_core_config(dash_cfg_path)
+    cpu_tracker = _ProcessCpuTracker()
+    rescale_count = 0
 
     t_train_start = time.perf_counter()
 
@@ -774,12 +860,37 @@ def train_stage1(
                 _activate_speedrun_mode(env, best_completion_frames, None)
             obs = env.reset_all()
             n_envs = env.num_envs
+            cpu_tracker.sample()  # prime child Godot worker PIDs after spawn
 
             # Pre-check if step limit already reached on resume
             if step_limit is not None and global_step >= step_limit:
                 stop_reason = "total_steps"
 
             while stop_reason is None and not stop_requested:
+                # Check for live mid-training core rescale from Dashboard topbar
+                cur_mtime, cur_rev, cfg_cores, cfg_preset = _read_live_core_config(dash_cfg_path)
+                if cfg_cores is not None and (cur_mtime > last_cfg_mtime or cur_rev > last_cfg_rev):
+                    last_cfg_mtime, last_cfg_rev = cur_mtime, cur_rev
+                    target_workers = max(1, min(int(cfg_cores), CPU_COUNT))
+                    if target_workers != n_workers:
+                        old_w, old_envs = n_workers, n_envs
+                        obs = env.resize_workers(target_workers, current_obs=obs)
+                        n_workers = env.num_workers
+                        n_envs = env.num_envs
+                        if cfg_preset:
+                            preset = cfg_preset
+                        rescale_count += 1
+                        cpu_tracker.sample()  # prime any newly spawned workers
+                        console.print(
+                            f"[bold cyan][Live Rescale][/] workers {old_w} -> {n_workers} "
+                            f"({old_envs} -> {n_envs} agents)"
+                        )
+
+                # Adaptive plateau entropy & curiosity boost (pre-completion only; Speedrun Mode stays sharp)
+                ent_coef, rnd_coef = compute_adaptive_coefs(
+                    no_improve_iters, last_iter_entropy, speedrun_mode_active
+                )
+
                 t_iter = time.perf_counter()
                 env.action_repeat = cur_action_repeat
 
@@ -998,8 +1109,9 @@ def train_stage1(
                             )
                         )
 
-                # RAM safeguard
-                rss_gb = _total_rss_gb()
+                # RAM safeguard + live CPU usage telemetry (trainer + child Godot workers)
+                rss_gb, job_cpu_cores, host_cpu_pct = cpu_tracker.sample()
+                last_iter_entropy = last_ent
                 if rss_gb > max_ram_gb * 0.85:
                     env.trim_memory()
                     gc.collect()
@@ -1066,6 +1178,7 @@ def train_stage1(
                     "pg_loss": round(last_pg_loss, 4),
                     "vf_loss": round(last_vf_loss, 4),
                     "entropy": round(last_ent, 4),
+                    "ent_coef": round(ent_coef, 4),
                     "rnd_loss": round(float(rnd_loss.item()), 5),
                     "iter_best_prog": round(iter_best_prog, 2),
                     "best_progress": round(best_progress, 2),
@@ -1078,6 +1191,8 @@ def train_stage1(
                     "action_repeat": cur_action_repeat,
                     "curated": curated_count,
                     "rss_gb": round(rss_gb, 2),
+                    "job_cpu_cores": round(job_cpu_cores, 2),
+                    "host_cpu_pct": round(host_cpu_pct, 1),
                     "device": eff_mode,
                     "workers": n_workers,
                     "no_improve_iters": no_improve_iters,
@@ -1138,6 +1253,7 @@ def train_stage1(
         "completions_total": completions_total,
         "frame0_evals": frame0_eval_count,
         "frame0_resnaps": frame0_resnap_count,
+        "live_rescales": rescale_count,
         "device": eff_mode,
         "workers": n_workers,
         "agents_per_worker": apw,

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ALTTCO TAS Control Center v3</title>
+<title>ALTTCO TAS Control Center v4</title>
 <style>
   :root {
     --bg: #080c18;
@@ -173,6 +173,20 @@
     color: #041121;
     border-color: var(--accent);
     font-weight: 700;
+  }
+  .top-cores-input {
+    width: 48px !important;
+    min-width: 48px !important;
+    padding: 3px 6px !important;
+    font-size: 11px !important;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+  .svg-chart-full {
+    margin-top: 2px;
+  }
+  .svg-chart-full .svg-chart-wrap {
+    height: 138px;
   }
 
   /* Navigation Tabs */
@@ -599,7 +613,7 @@
 
 <!-- Persistent Top Telemetry & Active Job Bar -->
 <header class="topbar">
-  <div class="brand">ALTTCO <span>TAS</span> Control Center <small>v3</small></div>
+  <div class="brand">ALTTCO <span>TAS</span> Control Center <small>v4</small></div>
   <div class="telem-group">
     <div class="pill pill-job" id="jobPill">IDLE</div>
     <div class="top-goal" id="topGoalWrap">
@@ -618,6 +632,8 @@
     <button data-preset="max">Max (14)</button>
     <button data-preset="balanced">Balanced (10)</button>
     <button data-preset="quiet">Quiet (6)</button>
+    <input id="topCoresInput" class="top-cores-input" type="number" min="1" max="15" title="Live core count (1-15)" placeholder="c" />
+    <button id="topCoresApply" type="button" title="Apply explicit core count (live-rescales active training/polish)">Set</button>
   </div>
 </header>
 
@@ -675,6 +691,13 @@
             </div>
             <div class="svg-chart-wrap" id="svgChartEntRam"></div>
           </div>
+        </div>
+        <div class="svg-chart-card svg-chart-full">
+          <div class="svg-chart-head">
+            <span>CPU Usage (Job Cores, Target Workers &amp; Host %)</span>
+            <span class="svg-chart-legend" id="legCpu"></span>
+          </div>
+          <div class="svg-chart-wrap" id="svgChartCpu"></div>
         </div>
       </div>
 
@@ -1148,14 +1171,30 @@ async function pollLogs() {
   } catch {}
 }
 
-// Presets
-document.querySelectorAll('#presets button').forEach(b => {
+// Presets & live mid-training core rescaling
+document.querySelectorAll('#presets button[data-preset]').forEach(b => {
   b.onclick = async () => {
-    await api('/api/preset', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({preset: b.dataset.preset})});
-    toast(`Core preset switched to ${b.dataset.preset.toUpperCase()}`);
-    refreshStatus();
+    try {
+      const res = await api('/api/preset', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({preset: b.dataset.preset})});
+      toast(res.live_rescale
+        ? `Live-rescaling active job to ${b.dataset.preset.toUpperCase()} (${res.cores} cores) on next iteration...`
+        : `Core preset switched to ${b.dataset.preset.toUpperCase()} (${res.cores} cores)`);
+      refreshStatus();
+    } catch (e) { toast(e.message, true); }
   };
 });
+document.getElementById('topCoresApply').onclick = async () => {
+  const raw = document.getElementById('topCoresInput').value.trim();
+  const c = Number(raw);
+  if (!raw || !Number.isFinite(c) || c < 1) { toast('Enter a valid core count (>= 1)', true); return; }
+  try {
+    const res = await api('/api/preset', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({cores: Math.round(c)})});
+    toast(res.live_rescale
+      ? `Live-rescaling active job to ${res.cores} cores on next iteration...`
+      : `Custom core count set to ${res.cores} cores`);
+    refreshStatus();
+  } catch (e) { toast(e.message, true); }
+};
 
 function renderGoalBanner(prefix, activeKind) {
   const banner = document.getElementById(prefix + 'GoalBanner');
@@ -1305,7 +1344,13 @@ async function refreshStatus() {
   const ro = document.getElementById('roPill');
   ro.className = 'pill pill-ro ' + (st.alttco_readonly_ok ? 'good' : 'bad');
   ro.innerHTML = `ALTTCO/ <strong>${st.alttco_readonly_ok ? `RO OK (${st.alttco_file_count})` : 'MODIFIED!'}</strong>`;
-  document.querySelectorAll('#presets button').forEach(b => b.classList.toggle('active', b.dataset.preset === st.config.preset));
+  document.querySelectorAll('#presets button[data-preset]').forEach(b => b.classList.toggle('active', b.dataset.preset === st.config.preset));
+  const cInp = document.getElementById('topCoresInput');
+  if (cInp && document.activeElement !== cInp && st.config && st.config.cores) {
+    cInp.max = String(st.cpu_count || 15);
+    cInp.value = String(st.config.cores);
+  }
+  window._cpuCount = st.cpu_count || 15;
   if (st.benchmark) {
     document.getElementById('benchRows').innerHTML = st.benchmark.results.map(r => `
       <tr>
@@ -1331,9 +1376,9 @@ function renderSvgChart(containerId, legendId, pts, cfg) {
   }
 
   const W = Math.max(240, Math.round(wrap.clientWidth || 300));
-  const H = 152;
+  const H = Math.max(120, Math.round(wrap.clientHeight || 152));
   const dualRight = cfg.series.some(s => s.axis === 'right');
-  const padL = 36, padR = dualRight ? 34 : 10, padT = 8, padB = 20;
+  const padL = 36, padR = dualRight ? 36 : 10, padT = 8, padB = 20;
   const pw = W - padL - padR;
   const ph = H - padT - padB;
 
@@ -1342,7 +1387,9 @@ function renderSvgChart(containerId, legendId, pts, cfg) {
     let lo = Infinity, hi = -Infinity;
     for (const s of ss) {
       for (const p of pts) {
-        const v = Number(s.get(p));
+        const raw = s.get(p);
+        if (raw === null || raw === undefined) continue;
+        const v = Number(raw);
         if (Number.isFinite(v)) { if (v < lo) lo = v; if (v > hi) hi = v; }
       }
     }
@@ -1375,7 +1422,7 @@ function renderSvgChart(containerId, legendId, pts, cfg) {
     gridSvg += `<text x="${padL - 4}" y="${(y + 3).toFixed(1)}" fill="#7f93bd" font-size="9" text-anchor="end">${cfg.leftFmt ? cfg.leftFmt(lv) : fmtNum(lv, cfg.leftDp ?? 0)}</text>`;
     if (dualRight) {
       const rv = rMin + frac * (rMax - rMin);
-      gridSvg += `<text x="${padL + pw + 4}" y="${(y + 3).toFixed(1)}" fill="#38bdf8" font-size="9" text-anchor="start">${cfg.rightFmt ? cfg.rightFmt(rv) : fmtNum(rv, cfg.rightDp ?? 1)}</text>`;
+      gridSvg += `<text x="${padL + pw + 4}" y="${(y + 3).toFixed(1)}" fill="${cfg.rightColor || '#38bdf8'}" font-size="9" text-anchor="start">${cfg.rightFmt ? cfg.rightFmt(rv) : fmtNum(rv, cfg.rightDp ?? 1)}</text>`;
     }
   }
 
@@ -1388,27 +1435,51 @@ function renderSvgChart(containerId, legendId, pts, cfg) {
     gridSvg += `<text x="${x.toFixed(1)}" y="${H - 4}" fill="#7f93bd" font-size="9" text-anchor="${anchor}">${itLbl}</text>`;
   }
 
-  // Series paths
+  // Series paths (null/undefined values cleanly break segments so legacy rows don't plot 0)
   let pathsSvg = '';
   let legHtml = '';
-  cfg.series.forEach((s, si) => {
+  cfg.series.forEach((s) => {
     const axis = s.axis || 'left';
     let d = '';
-    let lastVal = 0;
+    let areaSegs = '';
+    let curSeg = '';
+    let segStartX = null;
+    let segEndX = null;
+    let lastVal = null;
+    const closeSeg = () => {
+      if (s.area && curSeg && segStartX !== null && segEndX !== null && segStartX !== segEndX) {
+        areaSegs += `<path d="${curSeg}L${segEndX},${(padT + ph).toFixed(1)}L${segStartX},${(padT + ph).toFixed(1)}Z" fill="${s.color}" fill-opacity="0.11" stroke="none" />`;
+      }
+      curSeg = '';
+      segStartX = null;
+      segEndX = null;
+    };
     for (let i = 0; i < pts.length; i++) {
-      const v = Number(s.get(pts[i]) ?? 0);
+      const raw = s.get(pts[i]);
+      if (raw === null || raw === undefined || !Number.isFinite(Number(raw))) {
+        closeSeg();
+        continue;
+      }
+      const v = Number(raw);
       lastVal = v;
       const x = xOf(i).toFixed(1);
       const y = yOf(v, axis).toFixed(1);
-      d += (i === 0 ? `M${x},${y}` : `L${x},${y}`);
+      if (!curSeg) {
+        curSeg = `M${x},${y}`;
+        segStartX = x;
+      } else {
+        curSeg += `L${x},${y}`;
+      }
+      segEndX = x;
+      d += (!d || segStartX === x ? `M${x},${y}` : `L${x},${y}`);
     }
-    if (s.area && pts.length > 1) {
-      const areaD = `${d}L${xOf(pts.length - 1).toFixed(1)},${(padT + ph).toFixed(1)}L${xOf(0).toFixed(1)},${(padT + ph).toFixed(1)}Z`;
-      pathsSvg += `<path d="${areaD}" fill="${s.color}" fill-opacity="0.10" stroke="none" />`;
-    }
+    closeSeg();
+    if (areaSegs) pathsSvg += areaSegs;
     const dash = s.dash ? ` stroke-dasharray="${s.dash}"` : '';
-    pathsSvg += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="${s.width || 1.8}"${dash} stroke-linejoin="round" stroke-linecap="round" />`;
-    const disp = s.fmt ? s.fmt(lastVal) : fmtNum(lastVal, s.dp ?? 1);
+    if (d) {
+      pathsSvg += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="${s.width || 1.8}"${dash} stroke-linejoin="round" stroke-linecap="round" />`;
+    }
+    const disp = lastVal === null ? '—' : (s.fmt ? s.fmt(lastVal) : fmtNum(lastVal, s.dp ?? 1));
     legHtml += `<span style="color:${s.color};">${s.label}: <strong>${disp}</strong></span>`;
   });
   if (legEl) legEl.innerHTML = legHtml;
@@ -1439,9 +1510,14 @@ function renderSvgChart(containerId, legendId, pts, cfg) {
     xhair.setAttribute('x2', cx.toFixed(1));
     xhair.style.display = 'block';
     const rows = cfg.series.map((s, si) => {
-      const v = Number(s.get(p) ?? 0);
-      const cy = yOf(v, s.axis || 'left');
+      const raw = s.get(p);
       const dot = document.getElementById(`${uid}_dot_${si}`);
+      if (raw === null || raw === undefined || !Number.isFinite(Number(raw))) {
+        if (dot) dot.style.display = 'none';
+        return `<div><span style="color:${s.color};">●</span> ${s.label}: <strong>—</strong></div>`;
+      }
+      const v = Number(raw);
+      const cy = yOf(v, s.axis || 'left');
       if (dot) { dot.setAttribute('cx', cx.toFixed(1)); dot.setAttribute('cy', cy.toFixed(1)); dot.style.display = 'block'; }
       const fv = s.fmt ? s.fmt(v) : fmtNum(v, s.dp ?? 2);
       return `<div><span style="color:${s.color};">●</span> ${s.label}: <strong>${fv}</strong></div>`;
@@ -1488,6 +1564,16 @@ function renderAllCharts(pts) {
     series: [
       { label: 'Entropy', color: '#f472b6', axis: 'left', width: 1.8, get: p => p.entropy ?? 0, fmt: v => v.toFixed(3) },
       { label: 'RAM', color: '#38bdf8', axis: 'right', width: 1.6, dash: '4,2', get: p => p.rss_gb ?? 0, fmt: v => v.toFixed(2) + ' GB' },
+    ],
+  });
+  const maxCores = window._cpuCount || 15;
+  renderSvgChart('svgChartCpu', 'legCpu', pts, {
+    leftMin: 0, leftMax: maxCores, leftFmt: v => `${v.toFixed(0)}c`,
+    rightMin: 0, rightMax: 100, rightFmt: v => `${Math.round(v)}%`, rightColor: '#34d399',
+    series: [
+      { label: 'Job Cores', color: '#38bdf8', axis: 'left', width: 2.0, area: true, get: p => p.job_cpu_cores ?? null, fmt: v => v.toFixed(2) + 'c' },
+      { label: 'Workers', color: '#fbbf24', axis: 'left', width: 1.5, dash: '4,3', get: p => p.workers ?? null, fmt: v => `${Math.round(v)}w` },
+      { label: 'Host CPU', color: '#34d399', axis: 'right', width: 1.4, dash: '2,2', get: p => p.host_cpu_pct ?? null, fmt: v => v.toFixed(0) + '%' },
     ],
   });
 }

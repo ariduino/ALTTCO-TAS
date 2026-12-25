@@ -33,7 +33,7 @@ from .replay import filter_index_runs, load_index, load_replay
 from .renderer import probe_video, watch_replay
 from .sync import verify_alttco_untouched
 
-app = FastAPI(title="ALTTCO TAS Control Center", version="3.0.0")
+app = FastAPI(title="ALTTCO TAS Control Center", version="4.0.0")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _ckpt_cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -242,7 +242,7 @@ def _start_or_409(**kwargs: Any) -> dict[str, Any]:
 
 @app.get("/api/health")
 def api_health() -> dict[str, Any]:
-    return {"status": "ok", "service": "alttco-tas", "version": "3.0.0", "time": time.time()}
+    return {"status": "ok", "service": "alttco-tas", "version": "4.0.0", "time": time.time()}
 
 
 @app.get("/api/telemetry")
@@ -394,8 +394,12 @@ def api_set_preset(req: PresetRequest) -> dict[str, Any]:
     if req.cores is not None:
         cfg["cores"] = max(1, min(int(req.cores), CPU_COUNT))
         cfg["preset"] = "custom"
+    cfg["revision"] = int(cfg.get("revision", 0)) + 1
+    cfg["updated_at"] = time.time()
     _save_dash_cfg(cfg)
-    return cfg
+    active = job_manager.get_active_job()
+    live_rescale = bool(active is not None and active.get("kind") in ("train", "polish"))
+    return {**cfg, "live_rescale": live_rescale}
 
 
 def _downsample_metrics(pts: list[dict[str, Any]], max_points: int) -> list[dict[str, Any]]:

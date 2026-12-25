@@ -8,6 +8,7 @@ verifies every new PB from frame 0 in a clean single-player global-Input run.
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import math
 import os
 import random
@@ -19,7 +20,14 @@ from typing import Any
 
 from rich.console import Console
 
-from .config import DEFAULT_PRESET, get_runs_dir, get_runs_index_path, resolve_num_workers
+from .config import (
+    CPU_COUNT,
+    DEFAULT_PRESET,
+    get_dashboard_config_path,
+    get_runs_dir,
+    get_runs_index_path,
+    resolve_num_workers,
+)
 from .curator import RunCurator
 from .ipc import GodotWorker
 from .level_inspector import LevelMap
@@ -279,112 +287,150 @@ def polish_replay(
     no_improve_gens = 0
     base_res: dict[str, Any] = {}
 
+    dash_cfg_path = get_dashboard_config_path()
+
+    def _read_dash_cfg() -> tuple[float, int, int | None]:
+        if not dash_cfg_path.exists():
+            return 0.0, 0, None
+        try:
+            st_f = dash_cfg_path.stat()
+            d = json.loads(dash_cfg_path.read_text(encoding="utf-8"))
+            return float(st_f.st_mtime), int(d.get("revision", 0)), (int(d["cores"]) if d.get("cores") else None)
+        except Exception:
+            return 0.0, 0, None
+
+    last_cfg_mtime, last_cfg_rev, _ = _read_dash_cfg()
+
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
-            workers = list(pool.map(lambda wid: GodotWorker(apw, wid), range(n_workers)))
-            try:
-                # Evaluate seed baseline
-                padded = [best_actions] + [best_actions] * (apw - 1)
-                base_res = _eval_batch_on_worker(workers[0], padded, level_map)[0]
-                best_metrics = base_res
-                seed_summary = (
-                    f"DONE {base_res['completion_frames']}f"
-                    if base_res["completed"]
-                    else f"prog={base_res['max_progress_pct']:.2f}% @f{base_res['peak_progress_frame']}"
-                )
-                console.print(f"  [dim]Seed baseline:[/] {seed_summary}")
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(n_workers, CPU_COUNT))
+        workers = list(pool.map(lambda wid: GodotWorker(apw, wid), range(n_workers)))
+        try:
+            # Evaluate seed baseline
+            padded = [best_actions] + [best_actions] * (apw - 1)
+            base_res = _eval_batch_on_worker(workers[0], padded, level_map)[0]
+            best_metrics = base_res
+            seed_summary = (
+                f"DONE {base_res['completion_frames']}f"
+                if base_res["completed"]
+                else f"prog={base_res['max_progress_pct']:.2f}% @f{base_res['peak_progress_frame']}"
+            )
+            console.print(f"  [dim]Seed baseline:[/] {seed_summary}")
 
-                while stop_reason is None and not stop_requested:
-                    gen += 1
-                    cands = [_mutate_actions(best_actions, rng) for _ in range(population)]
-                    # Chunk across workers
-                    batch_size = n_workers * apw
-                    gen_best_act: list[int] | None = None
-                    gen_best_met: dict[str, Any] = best_metrics
+            while stop_reason is None and not stop_requested:
+                # Live mid-polish core rescale check at generation boundary
+                cur_mtime, cur_rev, cfg_cores = _read_dash_cfg()
+                if cfg_cores is not None and (cur_mtime > last_cfg_mtime or cur_rev > last_cfg_rev):
+                    last_cfg_mtime, last_cfg_rev = cur_mtime, cur_rev
+                    desired = min(max(1, min(cfg_cores, CPU_COUNT)), max(1, math.ceil(population / apw)))
+                    if desired != n_workers:
+                        old_nw = n_workers
+                        if desired < old_nw:
+                            for w in workers[desired:]:
+                                try:
+                                    w.close()
+                                except Exception:
+                                    pass
+                            workers = workers[:desired]
+                        else:
+                            extra = list(pool.map(lambda wid: GodotWorker(apw, wid), range(old_nw, desired)))
+                            workers.extend(extra)
+                        n_workers = len(workers)
+                        console.print(f"  [bold cyan][Live Rescale][/] polisher workers {old_nw} -> {n_workers}")
 
-                    for start in range(0, len(cands), batch_size):
-                        sub = cands[start : start + batch_size]
-                        futs = []
-                        active_chunks: list[list[int]] = []
-                        for wid in range(n_workers):
-                            chunk = sub[wid * apw : (wid + 1) * apw]
-                            if not chunk:
-                                break
-                            padded_chunk = chunk + [chunk[-1]] * (apw - len(chunk))
-                            futs.append((wid, len(chunk), pool.submit(_eval_batch_on_worker, workers[wid], padded_chunk, level_map)))
-                            active_chunks.extend(chunk)
-                        offset = 0
-                        for _wid, real_len, fut in futs:
-                            res_list = fut.result()
-                            for j in range(real_len):
-                                met = res_list[j]
-                                if _is_better(met, gen_best_met):
-                                    gen_best_met = met
-                                    gen_best_act = active_chunks[offset + j]
-                            offset += real_len
+                gen += 1
+                cands = [_mutate_actions(best_actions, rng) for _ in range(population)]
+                # Chunk across workers
+                batch_size = n_workers * apw
+                gen_best_act: list[int] | None = None
+                gen_best_met: dict[str, Any] = best_metrics
 
-                    improved_this_gen = False
-                    if gen_best_act is not None:
-                        # Clean single-player global-Input verification from frame 0
-                        cur_res = curator.evaluate_and_curate(
-                            gen_best_act,
-                            iteration=gen,
-                            source="polish",
-                            extra_tags=["polished"],
-                            label=f"Polished Gen {gen}",
-                            force_save=True,
-                        )
-                        if cur_res is not None:
-                            ent = cur_res["entry"]
-                            verified_met = {
-                                "completed": ent["completed"],
-                                "completion_frames": ent["completion_frames"],
-                                "max_progress_pct": ent["max_progress_pct"],
-                                "peak_progress_frame": gen_best_met["peak_progress_frame"],
-                            }
-                            if _is_better(verified_met, best_metrics):
-                                best_actions = (
-                                    gen_best_act[: ent["completion_frames"]]
-                                    if ent["completed"] and ent["completion_frames"] is not None
-                                    else gen_best_act
-                                )
-                                best_metrics = verified_met
-                                improvements += 1
-                                improved_this_gen = True
-                                saved_runs.append(ent)
-                                msg = (
-                                    f"DONE {ent['completion_frames']}f ({ent['frame0_seconds']:.3f}s)"
-                                    if ent["completed"]
-                                    else f"prog={ent['max_progress_pct']:.2f}% @f{verified_met['peak_progress_frame']}"
-                                )
-                                console.print(f"  [bold green]gen {gen:02d} NEW PB:[/] {msg} -> {ent['run_id']}")
+                for start in range(0, len(cands), batch_size):
+                    sub = cands[start : start + batch_size]
+                    futs = []
+                    active_chunks: list[list[int]] = []
+                    for wid in range(n_workers):
+                        chunk = sub[wid * apw : (wid + 1) * apw]
+                        if not chunk:
+                            break
+                        padded_chunk = chunk + [chunk[-1]] * (apw - len(chunk))
+                        futs.append((wid, len(chunk), pool.submit(_eval_batch_on_worker, workers[wid], padded_chunk, level_map)))
+                        active_chunks.extend(chunk)
+                    offset = 0
+                    for _wid, real_len, fut in futs:
+                        res_list = fut.result()
+                        for j in range(real_len):
+                            met = res_list[j]
+                            if _is_better(met, gen_best_met):
+                                gen_best_met = met
+                                gen_best_act = active_chunks[offset + j]
+                        offset += real_len
 
-                    if improved_this_gen:
-                        no_improve_gens = 0
-                    else:
-                        no_improve_gens += 1
-                        if gen % 5 == 0 or (gen_limit is not None and gen == gen_limit):
-                            console.print(f"  [dim]gen {gen:02d}: no improvement (patience {no_improve_gens})[/]")
+                improved_this_gen = False
+                if gen_best_act is not None:
+                    # Clean single-player global-Input verification from frame 0
+                    cur_res = curator.evaluate_and_curate(
+                        gen_best_act,
+                        iteration=gen,
+                        source="polish",
+                        extra_tags=["polished"],
+                        label=f"Polished Gen {gen}",
+                        force_save=True,
+                    )
+                    if cur_res is not None:
+                        ent = cur_res["entry"]
+                        verified_met = {
+                            "completed": ent["completed"],
+                            "completion_frames": ent["completion_frames"],
+                            "max_progress_pct": ent["max_progress_pct"],
+                            "peak_progress_frame": gen_best_met["peak_progress_frame"],
+                        }
+                        if _is_better(verified_met, best_metrics):
+                            best_actions = (
+                                gen_best_act[: ent["completion_frames"]]
+                                if ent["completed"] and ent["completion_frames"] is not None
+                                else gen_best_act
+                            )
+                            best_metrics = verified_met
+                            improvements += 1
+                            improved_this_gen = True
+                            saved_runs.append(ent)
+                            msg = (
+                                f"DONE {ent['completion_frames']}f ({ent['frame0_seconds']:.3f}s)"
+                                if ent["completed"]
+                                else f"prog={ent['max_progress_pct']:.2f}% @f{verified_met['peak_progress_frame']}"
+                            )
+                            console.print(f"  [bold green]gen {gen:02d} NEW PB:[/] {msg} -> {ent['run_id']}")
 
-                    elapsed_now = time.perf_counter() - t0
-                    if stop_requested:
-                        stop_reason = "manual_stop"
-                    elif runtime_limit_s is not None and elapsed_now >= runtime_limit_s:
-                        stop_reason = "max_runtime"
-                    elif gen_limit is not None and gen >= gen_limit:
-                        stop_reason = "max_generations"
-                    elif (
-                        target_frames is not None
-                        and best_metrics.get("completed")
-                        and best_metrics.get("completion_frames") is not None
-                        and int(best_metrics["completion_frames"]) <= target_frames
-                    ):
-                        stop_reason = "target_time"
-                    elif patience_limit is not None and no_improve_gens >= patience_limit:
-                        stop_reason = "patience"
-            finally:
-                for w in workers:
+                if improved_this_gen:
+                    no_improve_gens = 0
+                else:
+                    no_improve_gens += 1
+                    if gen % 5 == 0 or (gen_limit is not None and gen == gen_limit):
+                        console.print(f"  [dim]gen {gen:02d}: no improvement (patience {no_improve_gens})[/]")
+
+                elapsed_now = time.perf_counter() - t0
+                if stop_requested:
+                    stop_reason = "manual_stop"
+                elif runtime_limit_s is not None and elapsed_now >= runtime_limit_s:
+                    stop_reason = "max_runtime"
+                elif gen_limit is not None and gen >= gen_limit:
+                    stop_reason = "max_generations"
+                elif (
+                    target_frames is not None
+                    and best_metrics.get("completed")
+                    and best_metrics.get("completion_frames") is not None
+                    and int(best_metrics["completion_frames"]) <= target_frames
+                ):
+                    stop_reason = "target_time"
+                elif patience_limit is not None and no_improve_gens >= patience_limit:
+                    stop_reason = "patience"
+        finally:
+            for w in workers:
+                try:
                     w.close()
+                except Exception:
+                    pass
+            pool.shutdown(wait=False)
     finally:
         signal.signal(signal.SIGINT, prev_handler)
         if caff_proc is not None:
