@@ -108,10 +108,21 @@ def _eval_batch_on_worker(
     worker: GodotWorker,
     candidates: list[list[int]],
     level_map: LevelMap,
+    abort_after_frames: int | None = None,
+    seed_prog_curve: list[float] | None = None,
+    pace_margin_pct: float = 8.0,
+    record_curve: bool = False,
 ) -> list[dict[str, Any]]:
-    """Evaluate len(candidates) == worker.num_agents replays in parallel from frame 0."""
+    """Evaluate len(candidates) == worker.num_agents replays in parallel from frame 0.
+
+    Supports early-aborting candidates that exceed `abort_after_frames` (when polishing a
+    completed run) or trail `seed_prog_curve[f]` by more than `pace_margin_pct` at 120-frame
+    checkpoints, yielding 3-10x faster Stage 2 polishing on long replays.
+    """
     n = worker.num_agents
     max_len = max((len(c) for c in candidates), default=0)
+    if abort_after_frames is not None and abort_after_frames > 0:
+        max_len = min(max_len, int(abort_after_frames))
     worker.reset(None)
 
     best_dist = [level_map.spawn_dist_px] * n
@@ -121,6 +132,8 @@ def _eval_batch_on_worker(
     comp_frame: list[int | None] = [None] * n
     peak_speed = [0.0] * n
     done_flags = [False] * n
+    frames_eval = 0
+    curve0: list[float] = []
 
     for f in range(max_len):
         acts = [
@@ -128,9 +141,20 @@ def _eval_batch_on_worker(
             for i in range(n)
         ]
         states = worker.step(acts, repeat=1)
+        frames_eval = f + 1
         all_done = True
+        check_pace = (
+            seed_prog_curve is not None
+            and f > 0
+            and (f % 120 == 0)
+            and f < len(seed_prog_curve)
+        )
+        pace_floor = (seed_prog_curve[f] - pace_margin_pct) if check_pace and seed_prog_curve is not None else -1.0
+
         for i in range(n):
             if i >= len(candidates):
+                continue
+            if done_flags[i]:
                 continue
             st = states[i]
             spd = math.hypot(st["vx"], st["vy"])
@@ -148,26 +172,32 @@ def _eval_batch_on_worker(
                     best_dist[i] = dpx
                     best_prog[i] = level_map.progress_pct(dpx)
                     best_prog_frame[i] = f
+                if check_pace and best_prog[i] < pace_floor:
+                    done_flags[i] = True
             if f + 1 >= len(candidates[i]):
                 done_flags[i] = True
             if not done_flags[i]:
                 all_done = False
+        if record_curve:
+            curve0.append(best_prog[0])
         if all_done:
             break
 
     out: list[dict[str, Any]] = []
     for i in range(len(candidates)):
-        out.append(
-            {
-                "completed": completed[i],
-                "completion_frames": comp_frame[i],
-                "max_progress_pct": best_prog[i],
-                "best_dist_px": best_dist[i],
-                "peak_progress_frame": best_prog_frame[i],
-                "peak_speed": peak_speed[i],
-                "total_frames": len(candidates[i]),
-            }
-        )
+        item: dict[str, Any] = {
+            "completed": completed[i],
+            "completion_frames": comp_frame[i],
+            "max_progress_pct": best_prog[i],
+            "best_dist_px": best_dist[i],
+            "peak_progress_frame": best_prog_frame[i],
+            "peak_speed": peak_speed[i],
+            "total_frames": len(candidates[i]),
+            "frames_evaluated": frames_eval,
+        }
+        if record_curve and i == 0:
+            item["prog_curve"] = curve0
+        out.append(item)
     return out
 
 
@@ -305,9 +335,10 @@ def polish_replay(
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(n_workers, CPU_COUNT))
         workers = list(pool.map(lambda wid: GodotWorker(apw, wid), range(n_workers)))
         try:
-            # Evaluate seed baseline
+            # Evaluate seed baseline & record per-frame progress curve for fast early-abort
             padded = [best_actions] + [best_actions] * (apw - 1)
-            base_res = _eval_batch_on_worker(workers[0], padded, level_map)[0]
+            base_res = _eval_batch_on_worker(workers[0], padded, level_map, record_curve=True)[0]
+            seed_prog_curve: list[float] | None = base_res.pop("prog_curve", None)
             best_metrics = base_res
             seed_summary = (
                 f"DONE {base_res['completion_frames']}f"
@@ -344,6 +375,11 @@ def polish_replay(
                 gen_best_act: list[int] | None = None
                 gen_best_met: dict[str, Any] = best_metrics
 
+                abort_cap = (
+                    int(best_metrics["completion_frames"])
+                    if best_metrics.get("completed") and best_metrics.get("completion_frames") is not None
+                    else None
+                )
                 for start in range(0, len(cands), batch_size):
                     sub = cands[start : start + batch_size]
                     futs = []
@@ -353,7 +389,20 @@ def polish_replay(
                         if not chunk:
                             break
                         padded_chunk = chunk + [chunk[-1]] * (apw - len(chunk))
-                        futs.append((wid, len(chunk), pool.submit(_eval_batch_on_worker, workers[wid], padded_chunk, level_map)))
+                        futs.append(
+                            (
+                                wid,
+                                len(chunk),
+                                pool.submit(
+                                    _eval_batch_on_worker,
+                                    workers[wid],
+                                    padded_chunk,
+                                    level_map,
+                                    abort_cap,
+                                    seed_prog_curve,
+                                ),
+                            )
+                        )
                         active_chunks.extend(chunk)
                     offset = 0
                     for _wid, real_len, fut in futs:

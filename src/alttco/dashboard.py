@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import socket
 import time
 from pathlib import Path
 from typing import Any
 
 import torch
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from .config import (
@@ -33,9 +34,43 @@ from .replay import filter_index_runs, load_index, load_replay
 from .renderer import probe_video, watch_replay
 from .sync import verify_alttco_untouched
 
-app = FastAPI(title="ALTTCO TAS Control Center", version="5.0.0")
+app = FastAPI(title="ALTTCO TAS Control Center", version="6.0.0")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
+
+
+def _detect_lan_ip() -> str | None:
+    """Return local Wi-Fi/LAN IPv4 address without sending network traffic."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("10.255.255.255", 1))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return str(ip)
+        finally:
+            s.close()
+    except Exception:
+        pass
+    return None
+
+
+@app.middleware("http")
+async def lan_readonly_guard(request: Request, call_next: Any) -> Any:
+    """Allow full Control Center on localhost; enforce strict read-only monitor on LAN/phone."""
+    client_host = request.client.host if request.client else ""
+    is_local = client_host in _LOOPBACK_HOSTS
+    if not is_local:
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Read-only LAN monitor: controls are only available from localhost"},
+            )
+        if request.url.path == "/":
+            mon_path = STATIC_DIR / "monitor.html"
+            return HTMLResponse(content=mon_path.read_text(encoding="utf-8"))
+    return await call_next(request)
 _ckpt_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _archive_ckpt_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _video_probe_cache: dict[str, tuple[float, int, dict[str, Any]]] = {}
@@ -241,8 +276,17 @@ def _start_or_409(**kwargs: Any) -> dict[str, Any]:
 
 
 @app.get("/api/health")
-def api_health() -> dict[str, Any]:
-    return {"status": "ok", "service": "alttco-tas", "version": "5.0.0", "time": time.time()}
+def api_health(request: Request) -> dict[str, Any]:
+    lan_ip = _detect_lan_ip()
+    port = request.url.port or 8000
+    return {
+        "status": "ok",
+        "service": "alttco-tas",
+        "version": "6.0.0",
+        "lan_ip": lan_ip,
+        "lan_monitor_url": f"http://{lan_ip}:{port}/monitor" if lan_ip else None,
+        "time": time.time(),
+    }
 
 
 @app.get("/api/telemetry")
@@ -851,6 +895,12 @@ def api_video_delete(filename: str) -> dict[str, Any]:
     _video_probe_cache.pop(str(path), None)
     path.unlink()
     return {"deleted": filename}
+
+
+@app.get("/monitor", response_class=HTMLResponse)
+def monitor_index() -> HTMLResponse:
+    html_path = STATIC_DIR / "monitor.html"
+    return HTMLResponse(content=html_path.read_text(encoding="utf-8"))
 
 
 @app.get("/", response_class=HTMLResponse)

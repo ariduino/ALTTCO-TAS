@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>ALTTCO TAS — Read-Only Monitor</title>
+<style>
+  :root {
+    --bg: #080c18;
+    --bg2: #0d1426;
+    --panel: #121a30;
+    --border: #243255;
+    --text: #e6eefc;
+    --muted: #8ea0c6;
+    --accent: #38bdf8;
+    --purple: #a78bfa;
+    --pink: #f472b6;
+    --good: #34d399;
+    --warn: #fbbf24;
+    --bad: #fb7185;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 12px 12px 28px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+    -webkit-text-size-adjust: 100%;
+  }
+  .wrap { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+  .header {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px;
+  }
+  .brand { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
+  .brand span { color: var(--accent); }
+  .badge {
+    font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+    background: rgba(52,211,153,0.14); color: var(--good); border: 1px solid rgba(52,211,153,0.4);
+  }
+  .refresh-row { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .btn-ref {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 4px 10px; font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  .btn-ref:active { opacity: 0.75; }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px;
+  }
+  .card h2 {
+    margin: 0 0 8px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px;
+    color: var(--muted); display: flex; justify-content: space-between; align-items: center;
+  }
+  .status-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .job-pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+    font-size: 11px; font-weight: 700; border: 1px solid var(--border); background: var(--bg2); color: var(--muted);
+  }
+  .job-pill.running { border-color: var(--accent); color: var(--accent); background: rgba(56,189,248,0.12); }
+  .goal-summary { font-size: 12px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+  .goal-track {
+    height: 9px; border-radius: 999px; background: rgba(142,160,198,0.22);
+    border: 1px solid rgba(142,160,198,0.38); overflow: hidden;
+  }
+  .goal-fill {
+    height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--good));
+    border-radius: 999px; transition: width 0.35s ease;
+  }
+  .timing-line { margin-top: 8px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  .kpi-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+  }
+  @media (min-width: 560px) { .kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+  .kpi {
+    background: var(--bg2); border: 1px solid var(--border); border-radius: 10px; padding: 9px 10px;
+  }
+  .kpi .v { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.2; }
+  .kpi .k { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; margin-top: 3px; }
+  .kpi .sub { font-size: 10px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+  .charts-grid { display: grid; grid-template-columns: 1fr; gap: 10px; }
+  @media (min-width: 560px) { .charts-grid { grid-template-columns: 1fr 1fr; } }
+  .chart-box {
+    background: var(--bg2); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px;
+  }
+  .chart-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 11px; margin-bottom: 4px; }
+  .chart-head .t { color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px; font-size: 10px; }
+  .chart-head .val { font-weight: 700; font-variant-numeric: tabular-nums; }
+  svg.spark { width: 100%; height: 96px; display: block; }
+
+  .map-wrap { display: flex; flex-direction: column; align-items: center; }
+  #monMap { width: 100%; max-width: 340px; height: 340px; background: #070b14; border: 1px solid var(--border); border-radius: 10px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 11px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 6px 5px; border-bottom: 1px solid rgba(36,50,85,0.6); }
+  th { color: var(--muted); font-size: 10px; text-transform: uppercase; }
+  .muted { color: var(--muted); }
+  .accent { color: var(--accent); }
+  .good { color: var(--good); }
+  .warn { color: var(--warn); }
+  .purple { color: var(--purple); }
+  .pink { color: var(--pink); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="header">
+    <div class="brand">
+      ALTTCO <span>TAS</span> Monitor
+      <span class="badge">READ-ONLY</span>
+    </div>
+    <div class="refresh-row">
+      <span id="lastUpdated">Loading…</span>
+      <span id="nextRefresh">· 60s</span>
+      <button class="btn-ref" id="btnRefreshNow" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <section class="card">
+    <div class="status-line">
+      <span class="job-pill" id="mJobPill">IDLE</span>
+      <span class="goal-summary" id="mGoalText">No active session</span>
+    </div>
+    <div class="goal-track"><div class="goal-fill" id="mGoalFill"></div></div>
+    <div class="timing-line" id="mTimingLine">Waiting for telemetry…</div>
+  </section>
+
+  <section class="kpi-grid">
+    <div class="kpi"><div class="v accent" id="kPb">—</div><div class="k">Verified PB</div><div class="sub" id="kIter">—</div></div>
+    <div class="kpi"><div class="v warn" id="kFrontier">—</div><div class="k">Frontier Peak</div><div class="sub" id="kSteps">—</div></div>
+    <div class="kpi"><div class="v good" id="kFps">—</div><div class="k">Physics FPS</div><div class="sub" id="kBreakdown">—</div></div>
+    <div class="kpi"><div class="v good" id="kFastest">—</div><div class="k">Fastest Win</div><div class="sub" id="kComps">—</div></div>
+    <div class="kpi"><div class="v purple" id="kArchive">—</div><div class="k">Archive Cells</div><div class="sub" id="kRep">—</div></div>
+    <div class="kpi"><div class="v pink" id="kEntropy">—</div><div class="k">Policy Entropy</div><div class="sub" id="kEntCoef">—</div></div>
+    <div class="kpi"><div class="v" id="kCpu">—</div><div class="k">CPU Usage</div><div class="sub" id="kWorkers">—</div></div>
+    <div class="kpi"><div class="v accent" id="kRam">—</div><div class="k">Job RAM</div><div class="sub" id="kRo">—</div></div>
+  </section>
+
+  <section class="charts-grid">
+    <div class="chart-box">
+      <div class="chart-head"><span class="t">Progress % (2h)</span><span class="val accent" id="cProgVal">—</span></div>
+      <svg class="spark" id="mChartProg" viewBox="0 0 320 96"></svg>
+    </div>
+    <div class="chart-box">
+      <div class="chart-head"><span class="t">Physics FPS (2h)</span><span class="val good" id="cFpsVal">—</span></div>
+      <svg class="spark" id="mChartFps" viewBox="0 0 320 96"></svg>
+    </div>
+    <div class="chart-box">
+      <div class="chart-head"><span class="t">Policy Entropy (2h)</span><span class="val pink" id="cEntVal">—</span></div>
+      <svg class="spark" id="mChartEnt" viewBox="0 0 320 96"></svg>
+    </div>
+    <div class="chart-box">
+      <div class="chart-head"><span class="t">CPU Cores & RAM (2h)</span><span class="val" id="cResVal">—</span></div>
+      <svg class="spark" id="mChartRes" viewBox="0 0 320 96"></svg>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Live Tower Map <span id="mMapMeta" class="muted"></span></h2>
+    <div class="map-wrap">
+      <canvas id="monMap"></canvas>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Top Verified Runs</h2>
+    <table>
+      <thead><tr><th>Run</th><th>Progress</th><th>Time</th><th>Tags</th></tr></thead>
+      <tbody id="mRunsBody"><tr><td colspan="4" class="muted">Loading…</td></tr></tbody>
+    </table>
+  </section>
+</div>
+
+<script>
+const REFRESH_SEC = 60;
+let countdown = REFRESH_SEC;
+let levelData = null;
+
+async function getJson(url) {
+  const r = await fetch(url, { cache: 'no-store' });
+  if (!r.ok) throw new Error(`${r.status}`);
+  return r.json();
+}
+
+function fmtSteps(n) {
+  if (!Number.isFinite(n)) return '—';
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
+  return String(Math.round(n));
+}
+
+function drawSpark(svgId, pts, series, yMinOpt, yMaxOpt) {
+  const svg = document.getElementById(svgId);
+  if (!svg) return;
+  const W = 320, H = 96, padL = 32, padR = 6, padT = 8, padB = 12;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  if (!pts || !pts.length) {
+    svg.innerHTML = `<text x="${W/2}" y="${H/2}" text-anchor="middle" fill="#8ea0c6" font-size="11">No data yet</text>`;
+    return;
+  }
+  let lo = Infinity, hi = -Infinity;
+  for (const s of series) {
+    for (const p of pts) {
+      const v = s.get(p);
+      if (v !== null && v !== undefined && Number.isFinite(Number(v))) {
+        lo = Math.min(lo, Number(v));
+        hi = Math.max(hi, Number(v));
+      }
+    }
+  }
+  if (!Number.isFinite(lo)) { lo = 0; hi = 1; }
+  if (yMinOpt !== undefined) lo = Math.min(lo, yMinOpt);
+  if (yMaxOpt !== undefined) hi = Math.max(hi, yMaxOpt);
+  if (hi - lo < 1e-6) { hi = lo + 1; }
+  const xOf = i => padL + (pts.length === 1 ? plotW : (i / (pts.length - 1)) * plotW);
+  const yOf = v => padT + (1 - (v - lo) / (hi - lo)) * plotH;
+
+  let html = '';
+  for (const frac of [0, 0.5, 1]) {
+    const y = padT + frac * plotH;
+    const val = hi - frac * (hi - lo);
+    html += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W-padR}" y2="${y.toFixed(1)}" stroke="rgba(142,160,198,0.14)" stroke-width="1"/>`;
+    html += `<text x="${padL-4}" y="${(y+3).toFixed(1)}" text-anchor="end" fill="#8ea0c6" font-size="9">${series[0].yFmt ? series[0].yFmt(val) : val.toFixed(0)}</text>`;
+  }
+  for (const s of series) {
+    const coords = [];
+    for (let i = 0; i < pts.length; i++) {
+      const v = s.get(pts[i]);
+      if (v !== null && v !== undefined && Number.isFinite(Number(v))) {
+        coords.push(`${xOf(i).toFixed(1)},${yOf(Number(v)).toFixed(1)}`);
+      }
+    }
+    if (coords.length > 1) {
+      if (s.area) {
+        const firstX = coords[0].split(',')[0];
+        const lastX = coords[coords.length - 1].split(',')[0];
+        const baseY = (padT + plotH).toFixed(1);
+        html += `<polygon points="${firstX},${baseY} ${coords.join(' ')} ${lastX},${baseY}" fill="${s.color}" fill-opacity="0.13"/>`;
+      }
+      html += `<polyline fill="none" stroke="${s.color}" stroke-width="1.8" ${s.dash ? `stroke-dasharray="${s.dash}"` : ''} points="${coords.join(' ')}"/>`;
+    }
+  }
+  svg.innerHTML = html;
+}
+
+function drawMap(archive) {
+  const cv = document.getElementById('monMap');
+  if (!cv || !levelData) return;
+  const rect = cv.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(200, Math.round(rect.width));
+  const H = Math.max(200, Math.round(rect.height));
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr);
+    cv.height = Math.round(H * dpr);
+  }
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const xMin = -320, xMax = 240, yMin = -3020, yMax = 120;
+  const padX = 12, padY = 12;
+  const sx = x => padX + (x - xMin) / (xMax - xMin) * (W - padX * 2);
+  const sy = y => padY + (y - yMin) / (yMax - yMin) * (H - padY * 2);
+  const cw = Math.max(1.2, 8 * (W - padX * 2) / (xMax - xMin));
+  const ch = Math.max(1.0, 8 * (H - padY * 2) / (yMax - yMin));
+  ctx.fillStyle = '#334155';
+  for (const [cx, cy] of (levelData.terrain_cells || [])) {
+    ctx.fillRect(sx(cx * 8), sy(cy * 8), cw, ch);
+  }
+  if (archive && archive.points && archive.points.length) {
+    for (const pt of archive.points) {
+      ctx.fillStyle = pt[3] ? 'rgba(56,189,248,0.85)' : 'rgba(167,139,250,0.45)';
+      ctx.fillRect(sx(pt[0]) - 1, sy(pt[1]) - 1, 2.2, 2.2);
+    }
+    if (archive.peak_point) {
+      const pp = archive.peak_point;
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath();
+      ctx.arc(sx(pp[0]), sy(pp[1]), 4.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    document.getElementById('mMapMeta').textContent = `${Number(archive.count || 0).toLocaleString()} cells · peak ${Number(archive.peak_prog || 0).toFixed(1)}%`;
+  }
+}
+
+async function refreshAll() {
+  try {
+    const [telem, status, metrics, archive, runs] = await Promise.all([
+      getJson('/api/telemetry'),
+      getJson('/api/status'),
+      getJson('/api/metrics?window=2h&max_points=240'),
+      getJson('/api/archive_points').catch(() => null),
+      getJson('/api/runs?limit=8').catch(() => ({ runs: [] })),
+    ]);
+    if (!levelData) {
+      levelData = await getJson('/api/level').catch(() => null);
+    }
+
+    const active = telem.active_job;
+    const pill = document.getElementById('mJobPill');
+    const goalText = document.getElementById('mGoalText');
+    const goalFill = document.getElementById('mGoalFill');
+    if (active && ['starting', 'running', 'stopping'].includes(active.status)) {
+      pill.textContent = `${String(active.kind || 'job').toUpperCase()} • ${String(active.status).toUpperCase()}`;
+      pill.className = 'job-pill running';
+      const gp = telem.goal_progress || active.goal_progress;
+      goalText.textContent = gp ? gp.summary : `${Math.round(active.elapsed_s || 0)}s elapsed`;
+      const pct = gp && gp.pct !== null && gp.pct !== undefined ? Math.max(2, Math.min(100, gp.pct)) : 0;
+      goalFill.style.width = `${pct}%`;
+    } else {
+      pill.textContent = 'IDLE';
+      pill.className = 'job-pill';
+      goalText.textContent = 'No active training session';
+      goalFill.style.width = '0%';
+    }
+
+    const pts = metrics.points || [];
+    const last = pts.length ? pts[pts.length - 1] : null;
+    if (last) {
+      const pb = Number(last.best_progress || 0);
+      const front = Number(last.frontier_peak_prog ?? last.iter_best_prog ?? pb);
+      document.getElementById('kPb').textContent = `${pb.toFixed(2)}%`;
+      document.getElementById('kIter').textContent = `it ${Number(last.iteration || 0).toLocaleString()}`;
+      document.getElementById('kFrontier').textContent = `${front.toFixed(2)}%`;
+      document.getElementById('kSteps').textContent = `${fmtSteps(last.global_step)} steps`;
+      document.getElementById('kFps').textContent = Math.round(last.fps || 0).toLocaleString();
+      const bStr = (last.godot_pct !== undefined)
+        ? `G ${Math.round(last.godot_pct)}% · Py ${Math.round(last.py_pct)}% · PPO ${Math.round(last.ppo_pct)}%`
+        : `${last.device || 'cpu'}`;
+      document.getElementById('kBreakdown').textContent = bStr;
+      document.getElementById('kFastest').textContent = last.best_completion_frames
+        ? `${(last.best_completion_frames / 60).toFixed(2)}s` : '—';
+      document.getElementById('kComps').textContent = `${last.completions_total || 0} wins`;
+      document.getElementById('kArchive').textContent = Number(last.archive_cells || 0).toLocaleString();
+      document.getElementById('kRep').textContent = `action_repeat=${last.action_repeat || 2}`;
+      document.getElementById('kEntropy').textContent = Number(last.entropy || 0).toFixed(3);
+      document.getElementById('kEntCoef').textContent = last.ent_coef ? `ent_coef=${last.ent_coef}` : 'policy spread';
+      const jobCpu = (active && telem.job_cpu_cores > 0.05) ? telem.job_cpu_cores : (last.job_cpu_cores || 0);
+      document.getElementById('kCpu').textContent = `${Number(jobCpu).toFixed(1)} / ${telem.cpu_count}c`;
+      document.getElementById('kWorkers').textContent = `${last.workers || '—'}w × ${last.agents_per_worker || '?'}ag`;
+      const ram = (active && telem.job_rss_gb > 0.05) ? telem.job_rss_gb : (last.rss_gb || 0);
+      document.getElementById('kRam').textContent = `${Number(ram).toFixed(2)} GB`;
+      document.getElementById('kRo').textContent = status.alttco_readonly_ok ? `ALTTCO/ RO OK (${status.alttco_file_count})` : 'RO CHECK WARN';
+      document.getElementById('mTimingLine').textContent = `Live: ${Math.round(last.fps || 0).toLocaleString()} FPS · ${bStr} · Host CPU ${Math.round(telem.host_cpu_pct || last.host_cpu_pct || 0)}%`;
+
+      document.getElementById('cProgVal').textContent = `${pb.toFixed(1)}% / ${front.toFixed(1)}%`;
+      document.getElementById('cFpsVal').textContent = Math.round(last.fps || 0).toLocaleString();
+      document.getElementById('cEntVal').textContent = Number(last.entropy || 0).toFixed(3);
+      document.getElementById('cResVal').textContent = `${Number(jobCpu).toFixed(1)}c · ${Number(ram).toFixed(1)}G`;
+    }
+
+    drawSpark('mChartProg', pts, [
+      { color: '#fbbf24', get: p => p.frontier_peak_prog ?? p.iter_best_prog ?? p.best_progress ?? 0, yFmt: v => `${Math.round(v)}%` },
+      { color: '#38bdf8', area: true, get: p => p.best_progress ?? 0 },
+    ], 0, 100);
+    drawSpark('mChartFps', pts, [
+      { color: '#34d399', area: true, get: p => p.fps ?? 0, yFmt: v => v >= 1000 ? `${(v/1000).toFixed(0)}k` : `${Math.round(v)}` },
+    ], 0);
+    drawSpark('mChartEnt', pts, [
+      { color: '#f472b6', area: true, get: p => p.entropy ?? 0, yFmt: v => v.toFixed(1) },
+    ], 0);
+    drawSpark('mChartRes', pts, [
+      { color: '#38bdf8', area: true, get: p => p.job_cpu_cores ?? 0, yFmt: v => `${v.toFixed(0)}c` },
+      { color: '#a78bfa', dash: '3,2', get: p => p.rss_gb ?? 0 },
+    ], 0);
+
+    drawMap(archive);
+
+    const runList = (runs.runs || []).slice(0, 6);
+    document.getElementById('mRunsBody').innerHTML = runList.length
+      ? runList.map(r => `<tr>
+          <td>${r.label || r.run_id}</td>
+          <td class="accent">${Number(r.max_progress_pct || 0).toFixed(2)}%</td>
+          <td>${r.completed && r.completion_frames ? `<span class="good">${(r.completion_frames/60).toFixed(2)}s</span>` : `${(Number(r.total_frames||0)/60).toFixed(1)}s`}</td>
+          <td class="muted">${(r.tags || []).slice(0, 2).join(', ')}</td>
+        </tr>`).join('')
+      : '<tr><td colspan="4" class="muted">No curated runs yet</td></tr>';
+
+    const now = new Date();
+    document.getElementById('lastUpdated').textContent = `Updated ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+    countdown = REFRESH_SEC;
+  } catch (e) {
+    document.getElementById('lastUpdated').textContent = `Refresh error (${e.message})`;
+  }
+}
+
+document.getElementById('btnRefreshNow').onclick = () => refreshAll();
+refreshAll();
+setInterval(() => {
+  countdown -= 1;
+  if (countdown <= 0) {
+    refreshAll();
+  } else {
+    document.getElementById('nextRefresh').textContent = `· ${countdown}s`;
+  }
+}, 1000);
+</script>
+</body>
+</html>

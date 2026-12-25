@@ -136,6 +136,18 @@ def _apply_cpu_thread_budget(target_cores: int) -> int:
     return n_threads
 
 
+def compute_minibatch_size(batch_n: int) -> int:
+    """Auto-scale PPO minibatch size with rollout batch size to balance throughput & gradient density."""
+    bn = max(1, int(batch_n))
+    if bn <= 7_168:
+        mb = 512
+    elif bn <= 16_384:
+        mb = 1024
+    else:
+        mb = 2048
+    return min(mb, bn)
+
+
 def compute_adaptive_coefs(
     no_improve_iters: int,
     last_entropy: float,
@@ -427,6 +439,7 @@ def train_stage1(
     eval_every_iters: int = 25,
     resnap_every_iters: int = 50,
     max_archive_prefix_frames: int = DEFAULT_MAX_ARCHIVE_PREFIX_FRAMES,
+    async_ppo: bool = True,
 ) -> dict[str, Any]:
     """Run Stage 1 PPO + RND + Go-Explore training with multi-condition stop rules."""
     console = Console()
@@ -479,8 +492,10 @@ def train_stage1(
     curator = RunCurator(level_map=level_map)
 
     model_train = ActorCritic(OBS_DIM).to(train_dev)
-    model_roll = model_train if rollout_dev == train_dev else ActorCritic(OBS_DIM).to(rollout_dev)
-    model_roll.load_state_dict({k: v.to(rollout_dev) for k, v in model_train.state_dict().items()})
+    need_separate_roll = async_ppo or (rollout_dev != train_dev)
+    model_roll = ActorCritic(OBS_DIM).to(rollout_dev) if need_separate_roll else model_train
+    if need_separate_roll:
+        model_roll.load_state_dict({k: v.to(rollout_dev) for k, v in model_train.state_dict().items()})
     rnd = RNDModule(OBS_DIM).to(train_dev)
     rnd_rms = RunningMeanStd()
 
@@ -570,8 +585,14 @@ def train_stage1(
     vf_coef = 0.5
     rnd_coef = 0.2
     ppo_epochs = 3
-    minibatch_size = 512
     last_iter_entropy = 1.0
+    last_pg_loss = 0.0
+    last_vf_loss = 0.0
+    last_ent = 1.0
+    last_rnd_loss = 0.0
+    last_ppo_wall_ms = 0.0
+    last_pb_ckpt_prog = best_progress
+    last_pb_ckpt_cf = best_completion_frames
 
     dash_cfg_path = get_dashboard_config_path()
     last_cfg_mtime, last_cfg_rev, _, _ = _read_live_core_config(dash_cfg_path)
@@ -579,6 +600,79 @@ def train_stage1(
     rescale_count = 0
 
     t_train_start = time.perf_counter()
+
+    def _run_ppo_rnd_update(
+        obs_b: np.ndarray,
+        act_b: np.ndarray,
+        logp_b: np.ndarray,
+        rew_b: np.ndarray,
+        done_b: np.ndarray,
+        val_b: np.ndarray,
+        next_v_arr: np.ndarray,
+        cur_ent_coef: float,
+        cur_rnd_coef: float,
+    ) -> tuple[float, float, float, float, float, int]:
+        t_u0 = time.perf_counter()
+        r_len, env_n = rew_b.shape
+        obs_flat_t = torch.from_numpy(obs_b.reshape(-1, OBS_DIM)).to(train_dev, dtype=torch.float32)
+        with torch.no_grad():
+            rnd_err = rnd.intrinsic_error(obs_flat_t).cpu().numpy()
+        rnd_rms.update(rnd_err)
+        rnd_norm = np.clip(rnd_err / rnd_rms.std(), 0.0, 5.0).reshape(r_len, env_n)
+        total_rew_buf = rew_b + cur_rnd_coef * rnd_norm.astype(np.float32)
+
+        adv_buf = np.zeros((r_len, env_n), dtype=np.float32)
+        last_gae = np.zeros(env_n, dtype=np.float32)
+        for t in reversed(range(r_len)):
+            non_term = 1.0 - done_b[t]
+            next_v = next_v_arr if t == r_len - 1 else val_b[t + 1]
+            delta = total_rew_buf[t] + gamma * next_v * non_term - val_b[t]
+            last_gae = delta + gamma * gae_lambda * non_term * last_gae
+            adv_buf[t] = last_gae
+        ret_buf = adv_buf + val_b
+
+        b_obs = obs_flat_t
+        b_act = torch.from_numpy(act_b.reshape(-1)).to(train_dev)
+        b_logp = torch.from_numpy(logp_b.reshape(-1)).to(train_dev)
+        b_adv = torch.from_numpy(adv_buf.reshape(-1)).to(train_dev)
+        b_ret = torch.from_numpy(ret_buf.reshape(-1)).to(train_dev)
+        b_adv = (b_adv - b_adv.mean()) / (b_adv.std() + 1e-8)
+
+        batch_n = b_obs.shape[0]
+        mb = compute_minibatch_size(batch_n)
+        pg_v = 0.0
+        vf_v = 0.0
+        ent_v = 0.0
+        for _epoch in range(ppo_epochs):
+            perm = torch.randperm(batch_n, device=train_dev)
+            for start in range(0, batch_n, mb):
+                idx = perm[start : start + mb]
+                _, new_logp, ent, new_val = model_train.get_action_and_value(b_obs[idx], b_act[idx])
+                ratio = (new_logp - b_logp[idx]).exp()
+                surr1 = ratio * b_adv[idx]
+                surr2 = torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef) * b_adv[idx]
+                pg_loss = -torch.min(surr1, surr2).mean()
+                vf_loss = F.mse_loss(new_val, b_ret[idx])
+                ent_loss = ent.mean()
+                loss = pg_loss + vf_coef * vf_loss - cur_ent_coef * ent_loss
+
+                opt_ppo.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(model_train.parameters(), 0.5)
+                opt_ppo.step()
+
+                pg_v = float(pg_loss.item())
+                vf_v = float(vf_loss.item())
+                ent_v = float(ent_loss.item())
+
+        r_idx = torch.randperm(batch_n, device=train_dev)[: min(1024, batch_n)]
+        rnd_loss = rnd.intrinsic_error(b_obs[r_idx]).mean()
+        opt_rnd.zero_grad()
+        rnd_loss.backward()
+        opt_rnd.step()
+        if train_dev.type == "mps":
+            torch.mps.synchronize()
+        return pg_v, vf_v, ent_v, float(rnd_loss.item()), (time.perf_counter() - t_u0) * 1000.0, mb
 
     def _save_ckpt(path: Path, env_ref: GodotVecEnv | None = None) -> None:
         tmp = path.with_suffix(".pt.tmp")
@@ -622,12 +716,30 @@ def train_stage1(
     speedrun_mode_active = best_completion_frames is not None
     curate_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     eval_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    ppo_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     pending_curation_futs: list[concurrent.futures.Future] = []
     pending_eval_fut: concurrent.futures.Future | None = None
     pending_resnap_fut: concurrent.futures.Future | None = None
     pending_seed_fut: concurrent.futures.Future | None = None
+    pending_ppo_fut: concurrent.futures.Future | None = None
     frame0_eval_count = 0
     frame0_resnap_count = 0
+
+    def _sync_roll_weights() -> None:
+        if model_roll is not model_train:
+            model_roll.load_state_dict({k: v.detach().to(rollout_dev) for k, v in model_train.state_dict().items()})
+
+    def _drain_pending_ppo() -> float:
+        nonlocal pending_ppo_fut, last_pg_loss, last_vf_loss, last_ent, last_rnd_loss, last_ppo_wall_ms, last_mb_used
+        if pending_ppo_fut is None:
+            return 0.0
+        t_w0 = time.perf_counter()
+        last_pg_loss, last_vf_loss, last_ent, last_rnd_loss, last_ppo_wall_ms, last_mb_used = pending_ppo_fut.result()
+        pending_ppo_fut = None
+        _sync_roll_weights()
+        return time.perf_counter() - t_w0
+
+    last_mb_used = 512
 
     def _activate_speedrun_mode(env_ref: GodotVecEnv, cf: int, winning_actions: bytes | None = None) -> None:
         nonlocal cur_action_repeat, ent_coef, rnd_coef, speedrun_mode_active, pending_seed_fut
@@ -900,6 +1012,7 @@ def train_stage1(
                     target_workers = max(1, min(int(cfg_cores), CPU_COUNT))
                     if target_workers != n_workers:
                         old_w, old_envs = n_workers, n_envs
+                        _drain_pending_ppo()
                         obs = env.resize_workers(target_workers, current_obs=obs)
                         n_workers = env.num_workers
                         n_envs = env.num_envs
@@ -919,6 +1032,8 @@ def train_stage1(
                 )
 
                 t_iter = time.perf_counter()
+                t_godot_sum = 0.0
+                t_ppo_wait = 0.0
                 env.action_repeat = cur_action_repeat
 
                 obs_buf = np.zeros((rollout_len, n_envs, OBS_DIM), dtype=np.float32)
@@ -933,6 +1048,7 @@ def train_stage1(
                     obs_buf[t] = obs
                     acts, logps, vals = model_roll.act_np(obs, rollout_dev)
                     next_obs, rews, dones, fin_eps = env.step(acts)
+                    t_godot_sum += env.last_godot_ipc_s
                     act_buf[t] = acts
                     logp_buf[t] = logps
                     rew_buf[t] = rews
@@ -947,69 +1063,19 @@ def train_stage1(
                 with torch.no_grad():
                     _, _, next_vals = model_roll.act_np(obs, rollout_dev)
 
-                # RND intrinsic reward bonus
-                obs_flat_t = torch.from_numpy(obs_buf.reshape(-1, OBS_DIM)).to(train_dev, dtype=torch.float32)
-                with torch.no_grad():
-                    rnd_err = rnd.intrinsic_error(obs_flat_t).cpu().numpy()
-                rnd_rms.update(rnd_err)
-                rnd_norm = np.clip(rnd_err / rnd_rms.std(), 0.0, 5.0).reshape(rollout_len, n_envs)
-                total_rew_buf = rew_buf + rnd_coef * rnd_norm.astype(np.float32)
-
-                # GAE
-                adv_buf = np.zeros((rollout_len, n_envs), dtype=np.float32)
-                last_gae = np.zeros(n_envs, dtype=np.float32)
-                for t in reversed(range(rollout_len)):
-                    non_term = 1.0 - done_buf[t]
-                    next_v = next_vals if t == rollout_len - 1 else val_buf[t + 1]
-                    delta = total_rew_buf[t] + gamma * next_v * non_term - val_buf[t]
-                    last_gae = delta + gamma * gae_lambda * non_term * last_gae
-                    adv_buf[t] = last_gae
-                ret_buf = adv_buf + val_buf
-
-                # Flatten tensors for PPO update
-                b_obs = obs_flat_t
-                b_act = torch.from_numpy(act_buf.reshape(-1)).to(train_dev)
-                b_logp = torch.from_numpy(logp_buf.reshape(-1)).to(train_dev)
-                b_adv = torch.from_numpy(adv_buf.reshape(-1)).to(train_dev)
-                b_ret = torch.from_numpy(ret_buf.reshape(-1)).to(train_dev)
-                b_adv = (b_adv - b_adv.mean()) / (b_adv.std() + 1e-8)
-
-                batch_n = b_obs.shape[0]
-                mb = min(minibatch_size, batch_n)
-                last_pg_loss = 0.0
-                last_vf_loss = 0.0
-                last_ent = 0.0
-                for _epoch in range(ppo_epochs):
-                    perm = torch.randperm(batch_n, device=train_dev)
-                    for start in range(0, batch_n, mb):
-                        idx = perm[start : start + mb]
-                        _, new_logp, ent, new_val = model_train.get_action_and_value(b_obs[idx], b_act[idx])
-                        ratio = (new_logp - b_logp[idx]).exp()
-                        surr1 = ratio * b_adv[idx]
-                        surr2 = torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef) * b_adv[idx]
-                        pg_loss = -torch.min(surr1, surr2).mean()
-                        vf_loss = F.mse_loss(new_val, b_ret[idx])
-                        ent_loss = ent.mean()
-                        loss = pg_loss + vf_coef * vf_loss - ent_coef * ent_loss
-
-                        opt_ppo.zero_grad()
-                        loss.backward()
-                        nn.utils.clip_grad_norm_(model_train.parameters(), 0.5)
-                        opt_ppo.step()
-
-                        last_pg_loss = float(pg_loss.item())
-                        last_vf_loss = float(vf_loss.item())
-                        last_ent = float(ent_loss.item())
-
-                # RND predictor update (subsample up to 1024)
-                r_idx = torch.randperm(batch_n, device=train_dev)[: min(1024, batch_n)]
-                rnd_loss = rnd.intrinsic_error(b_obs[r_idx]).mean()
-                opt_rnd.zero_grad()
-                rnd_loss.backward()
-                opt_rnd.step()
-
-                if rollout_dev != train_dev:
-                    model_roll.load_state_dict({k: v.to(rollout_dev) for k, v in model_train.state_dict().items()})
+                # 1-iteration async PPO pipeline: join previous background PPO update (if any)
+                # so model_train is idle & model_roll receives fresh weights, then run/submit this update.
+                t_ppo_wait += _drain_pending_ppo()
+                run_sync_this_iter = (not async_ppo) or (session_iters == 0)
+                if run_sync_this_iter:
+                    t_p0 = time.perf_counter()
+                    last_pg_loss, last_vf_loss, last_ent, last_rnd_loss, last_ppo_wall_ms, last_mb_used = (
+                        _run_ppo_rnd_update(
+                            obs_buf, act_buf, logp_buf, rew_buf, done_buf, val_buf, next_vals, ent_coef, rnd_coef
+                        )
+                    )
+                    _sync_roll_weights()
+                    t_ppo_wait += time.perf_counter() - t_p0
 
                 iteration += 1
 
@@ -1149,13 +1215,30 @@ def train_stage1(
                 arch_peak_now = env.archive_peak_prog
                 frontier_peak_prog = max(frontier_peak_prog, arch_peak_now, iter_best_prog, best_progress)
 
-                # Save checkpoint periodically (every 10 iters + first session iter) & prune old snapshots
+                # Save checkpoint periodically (every 10 iters + first session iter) & protected milestones
+                # Note: model_train is guaranteed idle right here before submitting async PPO for this iter.
                 if session_iters == 0 or iteration % 10 == 0:
                     _save_ckpt(ckpt_dir / "latest.pt", env)
                     _export_live_archive_points(env)
                 if iteration % 10 == 0:
                     _save_ckpt(ckpt_dir / f"ckpt_it{iteration:04d}.pt", env)
                     _prune_checkpoints(ckpt_dir, keep_recent=3)
+
+                # Protected milestone checkpoints (never deleted by _prune_checkpoints)
+                first_comp_ckpt = ckpt_dir / "ckpt_first_completion.pt"
+                if best_completion_frames is not None and not first_comp_ckpt.exists():
+                    _save_ckpt(first_comp_ckpt, env)
+                    console.print(f"  [bold green]Protected milestone saved:[/] {first_comp_ckpt.name}")
+                pb_improved_milestone = (
+                    best_completion_frames is not None
+                    and (last_pb_ckpt_cf is None or best_completion_frames < last_pb_ckpt_cf)
+                ) or (
+                    best_completion_frames is None and best_progress >= last_pb_ckpt_prog + 2.0
+                )
+                if pb_improved_milestone:
+                    _save_ckpt(ckpt_dir / "ckpt_best_pb.pt", env)
+                    last_pb_ckpt_prog = best_progress
+                    last_pb_ckpt_cf = best_completion_frames
 
                 # Track improvement for patience condition
                 session_iters += 1
@@ -1193,20 +1276,44 @@ def train_stage1(
                 elif patience_limit is not None and no_improve_iters >= patience_limit:
                     stop_reason = "patience"
 
+                # Submit iter's PPO/RND update asynchronously to overlap with next rollout
+                if not run_sync_this_iter:
+                    pending_ppo_fut = ppo_exec.submit(
+                        _run_ppo_rnd_update,
+                        obs_buf,
+                        act_buf,
+                        logp_buf,
+                        rew_buf,
+                        done_buf,
+                        val_buf,
+                        next_vals,
+                        ent_coef,
+                        rnd_coef,
+                    )
+
                 dt = max(1e-6, time.perf_counter() - t_iter)
                 fps = (rollout_len * n_envs * cur_action_repeat) / dt
+                t_godot_clamped = min(dt, t_godot_sum)
+                t_ppo_clamped = min(max(0.0, dt - t_godot_clamped), t_ppo_wait)
+                godot_pct = round(100.0 * t_godot_clamped / dt, 1)
+                ppo_pct = round(100.0 * t_ppo_clamped / dt, 1)
+                py_pct = round(max(0.0, 100.0 - godot_pct - ppo_pct), 1)
                 metric = {
                     "ts": time.time(),
                     "iteration": iteration,
                     "session_iter": session_iters,
                     "global_step": global_step,
                     "fps": round(fps, 1),
+                    "godot_pct": godot_pct,
+                    "py_pct": py_pct,
+                    "ppo_pct": ppo_pct,
+                    "ppo_wall_ms": round(last_ppo_wall_ms, 1),
                     "mean_reward": round(float(rew_buf.mean()), 4),
                     "pg_loss": round(last_pg_loss, 4),
                     "vf_loss": round(last_vf_loss, 4),
                     "entropy": round(last_ent, 4),
                     "ent_coef": round(ent_coef, 4),
-                    "rnd_loss": round(float(rnd_loss.item()), 5),
+                    "rnd_loss": round(last_rnd_loss, 5),
                     "iter_best_prog": round(iter_best_prog, 2),
                     "best_progress": round(best_progress, 2),
                     "frontier_peak_prog": round(frontier_peak_prog, 2),
@@ -1222,6 +1329,9 @@ def train_stage1(
                     "host_cpu_pct": round(host_cpu_pct, 1),
                     "device": eff_mode,
                     "workers": n_workers,
+                    "agents_per_worker": apw,
+                    "minibatch_size": last_mb_used,
+                    "async_ppo": bool(async_ppo),
                     "no_improve_iters": no_improve_iters,
                     "stop_reason": stop_reason,
                 }
@@ -1231,7 +1341,8 @@ def train_stage1(
                 step_target = f"{step_limit:,}" if step_limit is not None else "∞"
                 console.print(
                     f"[cyan]it {iteration:03d}[/] step={global_step:,}/{step_target} "
-                    f"fps={fps:,.0f} rew={metric['mean_reward']:+.3f} "
+                    f"fps={fps:,.0f} (G{godot_pct:.0f}/P{py_pct:.0f}/U{ppo_pct:.0f}%) "
+                    f"rew={metric['mean_reward']:+.3f} "
                     f"pb={best_progress:.1f}% peak={frontier_peak_prog:.1f}% arch={len(env.archive.cells)} "
                     f"rep={cur_action_repeat} rss={rss_gb:.1f}GB"
                     + (f" [yellow]stop={stop_reason}[/]" if stop_reason else "")
@@ -1240,7 +1351,8 @@ def train_stage1(
             if stop_reason is None and stop_requested:
                 stop_reason = "manual_stop"
 
-            # Drain pending async eval/resnap/curation jobs before saving final_run so index.json stays race-free
+            # Drain pending async PPO + eval/resnap/curation jobs before saving final_run so weights & index.json stay race-free
+            _drain_pending_ppo()
             _reap_eval_and_resnap(env, wait_all=True)
             _reap_curation(env, wait_all=True)
 
@@ -1259,6 +1371,7 @@ def train_stage1(
             _save_ckpt(ckpt_dir / "latest.pt", env)
             _export_live_archive_points(env)
     finally:
+        ppo_exec.shutdown(wait=True)
         eval_exec.shutdown(wait=True)
         curate_exec.shutdown(wait=True)
         signal.signal(signal.SIGINT, prev_handler)

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ALTTCO TAS Control Center v5</title>
+<title>ALTTCO TAS Control Center v6</title>
 <style>
   :root {
     --bg: #080c18;
@@ -607,7 +607,7 @@
 
 <!-- Persistent Top Telemetry & Active Job Bar -->
 <header class="topbar">
-  <div class="brand">ALTTCO <span>TAS</span> Control Center <small>v5</small></div>
+  <div class="brand">ALTTCO <span>TAS</span> Control Center <small>v6</small></div>
   <div class="telem-group">
     <div class="pill pill-job" id="jobPill">IDLE</div>
     <div class="top-goal" id="topGoalWrap">
@@ -638,6 +638,8 @@
   <button class="tab-btn" data-tab="polish">Polish</button>
   <button class="tab-btn" data-tab="render">Render &amp; Videos</button>
   <button class="tab-btn" data-tab="system">System &amp; Benchmark</button>
+  <div class="spacer"></div>
+  <a id="lanMonitorLink" href="/monitor" target="_blank" rel="noopener" class="pill" style="text-decoration:none;font-size:11px;margin:4px 0;color:var(--good);border-color:rgba(52,211,153,0.35);" title="Read-only mobile monitor">Phone Monitor ↗</a>
 </nav>
 
 <main class="workspace">
@@ -765,7 +767,9 @@
               <option value="4">4 agents / worker</option>
               <option value="6">6 agents / worker</option>
               <option value="8">8 agents / worker</option>
-              <option value="10">10 agents / worker</option>
+              <option value="12">12 agents / worker</option>
+              <option value="16">16 agents / worker (Recommended)</option>
+              <option value="24">24 agents / worker</option>
             </select>
           </div>
           <div class="form-row">
@@ -1554,6 +1558,18 @@ function renderAllCharts(pts) {
       { label: 'FPS', color: '#34d399', width: 1.9, area: true, get: p => p.fps ?? 0, fmt: v => Math.round(v).toLocaleString() },
     ],
   });
+  if (pts.length) {
+    const lp = pts[pts.length - 1];
+    if (lp.godot_pct !== undefined && lp.py_pct !== undefined && lp.ppo_pct !== undefined) {
+      const bText = `Godot ${Math.round(lp.godot_pct)}% · Py ${Math.round(lp.py_pct)}% · PPO ${Math.round(lp.ppo_pct)}%`;
+      const legFps = document.getElementById('legFps');
+      if (legFps) {
+        legFps.innerHTML += `<span style="margin-left:6px;color:var(--muted);font-size:10px;">(${bText})</span>`;
+      }
+      const tFpsPill = document.getElementById('tFps')?.parentElement;
+      if (tFpsPill) tFpsPill.title = `Iteration timing breakdown: ${bText}`;
+    }
+  }
   renderSvgChart('svgChartArchive', 'legArchive', pts, {
     leftMin: 0, leftDp: 0,
     series: [

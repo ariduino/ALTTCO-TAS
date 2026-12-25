@@ -87,15 +87,18 @@ def run_benchmark(
     has_mps = torch.backends.mps.is_available()
 
     candidates: list[tuple[str, torch.device, torch.device, int]] = [
-        ("cpu", torch.device("cpu"), torch.device("cpu"), 4),
-        ("cpu", torch.device("cpu"), torch.device("cpu"), 6),
         ("cpu", torch.device("cpu"), torch.device("cpu"), 8),
+        ("cpu", torch.device("cpu"), torch.device("cpu"), 12),
+        ("cpu", torch.device("cpu"), torch.device("cpu"), 16),
+        ("cpu", torch.device("cpu"), torch.device("cpu"), 24),
     ]
     if has_mps:
         candidates.extend(
             [
-                ("hybrid", torch.device("cpu"), torch.device("mps"), 6),
-                ("mps", torch.device("mps"), torch.device("mps"), 6),
+                ("hybrid", torch.device("cpu"), torch.device("mps"), 12),
+                ("hybrid", torch.device("cpu"), torch.device("mps"), 16),
+                ("hybrid", torch.device("cpu"), torch.device("mps"), 24),
+                ("mps", torch.device("mps"), torch.device("mps"), 16),
             ]
         )
 

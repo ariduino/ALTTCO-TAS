@@ -387,6 +387,7 @@ class GodotVecEnv:
         self.frontier_budget_frames = min(max_episode_frames, 2400)
         self.no_progress_frames = max(120, min(max_episode_frames, int(no_progress_frames)))
         self.best_completion_frames: int | None = None
+        self.last_godot_ipc_s: float = 0.0
         self.frontier_prob = frontier_prob
         self.action_repeat = max(1, int(action_repeat))
         self.level_map = level_map or LevelMap()
@@ -632,6 +633,8 @@ class GodotVecEnv:
         Returns (obs, rewards, dones, finished_episodes).
         """
         rep = self.action_repeat
+        t_ipc_total = 0.0
+        t_ipc0 = time.perf_counter()
         chunks = [
             actions[wid * self.agents_per_worker : (wid + 1) * self.agents_per_worker]
             for wid in range(self.num_workers)
@@ -646,13 +649,61 @@ class GodotVecEnv:
             for wid in range(self.num_workers)
         ]
         worker_states = [f.result() for f in futs]
+        t_ipc_total += time.perf_counter() - t_ipc0
         states = [s for ws in worker_states for s in ws]
 
-        rewards = np.zeros(self.num_envs, dtype=np.float32)
-        dones = np.zeros(self.num_envs, dtype=bool)
+        n = self.num_envs
+        lm = self.level_map
+        xs = np.fromiter((s["x"] for s in states), dtype=np.float32, count=n)
+        ys = np.fromiter((s["y"] for s in states), dtype=np.float32, count=n)
+        vxs = np.fromiter((s["vx"] for s in states), dtype=np.float32, count=n)
+        vys = np.fromiter((s["vy"] for s in states), dtype=np.float32, count=n)
+        completed_arr = np.fromiter((bool(s["completed"]) for s in states), dtype=bool, count=n)
+
+        # Vectorized BFS distance, progress %, speed, solid-clip, and anomaly checks
+        dpx_arr = lm.query_dist_batch(xs, ys)
+        if lm.spawn_dist_px > 1e-6:
+            prog_arr = np.clip((1.0 - dpx_arr / float(lm.spawn_dist_px)) * 100.0, 0.0, 100.0).astype(np.float32)
+        else:
+            prog_arr = np.zeros(n, dtype=np.float32)
+        prog_arr = np.where(completed_arr, np.float32(100.0), prog_arr)
+
+        spd_arr = np.hypot(vxs, vys)
+        self.ep_max_speed = np.maximum(self.ep_max_speed, spd_arr)
+
+        gx_arr = np.floor(xs * lm._inv_tile_size).astype(np.int32) - lm.min_cx
+        gy_arr = np.floor(ys * lm._inv_tile_size).astype(np.int32) - lm.min_cy
+        in_grid = (gx_arr >= 0) & (gx_arr < lm.width) & (gy_arr >= 0) & (gy_arr < lm.height)
+        solid_arr = np.zeros(n, dtype=bool)
+        if np.any(in_grid):
+            solid_arr[in_grid] = lm.solid[gy_arr[in_grid], gx_arr[in_grid]] != 0
+
+        anomaly_arr = (
+            ((spd_arr > 460.0) & (vys < -10.0))
+            | (np.abs(vxs) > 160.0)
+            | solid_arr
+            | (xs < lm.wb_left - 2.0)
+            | (xs > lm.wb_right + 2.0)
+        )
+
+        # Vectorized high-water-mark BFS progress & Speedrun Mode time pressure
+        speedrun_active = self.best_completion_frames is not None
+        rewards = np.full(n, -self.w_time * rep, dtype=np.float32)
+        improved_mask = dpx_arr < self.ep_best_dist
+        gain_px_arr = np.where(improved_mask, self.ep_best_dist - dpx_arr, np.float32(0.0))
+        rewards += np.float32(self.w_prog) * gain_px_arr
+        self.ep_best_dist = np.where(improved_mask, dpx_arr, self.ep_best_dist)
+        self.ep_best_prog = np.maximum(self.ep_best_prog, prog_arr)
+
+        dones = np.zeros(n, dtype=bool)
         finished_episodes: list[dict[str, Any]] = []
         to_reset_by_worker: dict[int, list[int]] = {}
         snap_candidates: list[tuple[int, dict[str, Any], float, float, bool]] = []
+        eff_prefix_cap = (
+            min(self.max_archive_prefix_frames, self.best_completion_frames - 1)
+            if self.best_completion_frames is not None
+            else self.max_archive_prefix_frames
+        )
 
         for i, st in enumerate(states):
             act = int(actions[i]) & 7
@@ -664,45 +715,24 @@ class GodotVecEnv:
                 self.ep_steps_since_reset[i] += delta_frames
             self.ep_frames[i] = cur_frame
 
-            dpx, _, _ = self.level_map.query_dist_and_grad(st["x"], st["y"])
-            prog = 100.0 if st["completed"] else self.level_map.progress_pct(dpx)
-            spd = math.hypot(st["vx"], st["vy"])
-            if spd > self.ep_max_speed[i]:
-                self.ep_max_speed[i] = spd
-
-            # One-time high-water-mark BFS progress reward
-            rew = -self.w_time * rep
-            if dpx < self.ep_best_dist[i]:
-                gain_px = float(self.ep_best_dist[i] - dpx)
-                rew += self.w_prog * gain_px
-                if gain_px >= 4.0:
-                    self.ep_frames_since_progress[i] = 0
-                else:
-                    self.ep_frames_since_progress[i] += delta_frames
-                self.ep_best_dist[i] = dpx
+            if gain_px_arr[i] >= 4.0:
+                self.ep_frames_since_progress[i] = 0
             else:
                 self.ep_frames_since_progress[i] += delta_frames
-            if prog > self.ep_best_prog[i]:
-                self.ep_best_prog[i] = prog
+
+            dpx = float(dpx_arr[i])
+            prog = float(prog_arr[i])
+            anomaly_hint = bool(anomaly_arr[i])
+            if anomaly_hint:
+                self.ep_had_anomaly_hint[i] = True
 
             # Count-based visitation novelty bonus
             ckey = GoExploreArchive.cell_key(st)
             cnt = self.visit_counts.get(ckey, 0) + 1
             self.visit_counts[ckey] = cnt
-            rew += self.w_count_novelty / math.sqrt(float(cnt))
+            rew_extra = self.w_count_novelty / math.sqrt(float(cnt))
 
-            # Anomaly hint check for snapshot/curation priority
-            anomaly_hint = (
-                (spd > 460.0 and st["vy"] < -10.0)
-                or abs(st["vx"]) > 160.0
-                or self.level_map.is_solid(st["x"], st["y"])
-                or st["x"] < self.level_map.wb_left - 2.0
-                or st["x"] > self.level_map.wb_right + 2.0
-            )
-            if anomaly_hint:
-                self.ep_had_anomaly_hint[i] = True
-
-            # Go-Explore archive candidate
+            # Go-Explore archive candidate + Speedrun split-pace bonus
             interesting = (
                 anomaly_hint
                 or (st["is_frozen"] and st["on_floor"])
@@ -712,33 +742,33 @@ class GodotVecEnv:
             if dpx < self.global_best_dist:
                 self.global_best_dist = dpx
             existing_cell = self.archive.cells.get(ckey)
+            if (
+                speedrun_active
+                and existing_cell is not None
+                and len(self.ep_actions[i]) + 15 < len(existing_cell.action_prefix)
+            ):
+                rew_extra += 0.35
+                interesting = True
             wants_floor_upgrade = bool(
                 st["on_floor"]
                 and existing_cell is not None
                 and not bool(existing_cell.state.get("on_floor", False))
             )
-            if not st["completed"] and (
-                existing_cell is None or interesting or wants_floor_upgrade
-            ):
-                eff_prefix_cap = (
-                    min(self.max_archive_prefix_frames, self.best_completion_frames - 1)
-                    if self.best_completion_frames is not None
-                    else self.max_archive_prefix_frames
-                )
+            completed = bool(completed_arr[i])
+            if not completed and (existing_cell is None or interesting or wants_floor_upgrade):
                 if len(self.ep_actions[i]) <= eff_prefix_cap:
                     if interesting or cnt == 1 or wants_floor_upgrade:
                         snap_candidates.append((i, st, dpx, prog, interesting))
 
             # Completion bonus (with extra PB-beating reward in Speedrun Mode)
-            completed = bool(st["completed"])
             if completed:
                 cur_f = int(self.ep_frames[i])
                 secs = max(0.5, cur_f / float(PHYSICS_HZ))
-                rew += self.completion_base + self.completion_speed_bonus / secs
+                rew_extra += self.completion_base + self.completion_speed_bonus / secs
                 if self.best_completion_frames is not None and cur_f < self.best_completion_frames:
-                    rew += 200.0 + 2.0 * float(self.best_completion_frames - cur_f)
+                    rew_extra += 200.0 + 2.0 * float(self.best_completion_frames - cur_f)
 
-            rewards[i] = rew
+            rewards[i] += np.float32(rew_extra)
 
             pb_cutoff = (
                 self.best_completion_frames is not None
@@ -792,7 +822,9 @@ class GodotVecEnv:
                 continue
             wid, aid = self._split_idx(env_i)
             try:
+                t_s0 = time.perf_counter()
                 blob = self.workers[wid].snapshot(aid)
+                t_ipc_total += time.perf_counter() - t_s0
                 self.archive.maybe_add(
                     st,
                     blob,
@@ -827,7 +859,9 @@ class GodotVecEnv:
                         cell = self.archive.sample(best_completion_frames=self.best_completion_frames)
                         if cell is not None:
                             try:
+                                t_r0 = time.perf_counter()
                                 ok = self.workers[wid].restore(aid, cell.blob)
+                                t_ipc_total += time.perf_counter() - t_r0
                             except (TimeoutError, ConnectionError, OSError) as exc:
                                 r_states = self._respawn_worker(wid, reason=exc)
                                 base = wid * self.agents_per_worker
@@ -859,7 +893,9 @@ class GodotVecEnv:
 
                 if spawn_aids:
                     try:
+                        t_r0 = time.perf_counter()
                         r_states = self.workers[wid].reset(spawn_aids)
+                        t_ipc_total += time.perf_counter() - t_r0
                     except (TimeoutError, ConnectionError, OSError) as exc:
                         r_states = self._respawn_worker(wid, reason=exc)
                         base = wid * self.agents_per_worker
@@ -871,6 +907,7 @@ class GodotVecEnv:
                         self._clear_env_slot(env_i)
                         states[env_i] = r_states[aid]
 
+        self.last_godot_ipc_s = t_ipc_total
         obs = self.level_map.build_observations(states)
         return obs, rewards, dones, finished_episodes
 
