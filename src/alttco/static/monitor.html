@@ -103,8 +103,18 @@
   .accent { color: var(--accent); }
   .good { color: var(--good); }
   .warn { color: var(--warn); }
+  .bad { color: var(--bad); }
   .purple { color: var(--purple); }
   .pink { color: var(--pink); }
+  .delta-pill {
+    display: inline-block; padding: 2px 7px; border-radius: 999px; font-weight: 700;
+    font-variant-numeric: tabular-nums; font-size: 11px;
+  }
+  .delta-good { color: var(--good); background: rgba(52,211,153,0.14); border: 1px solid rgba(52,211,153,0.35); }
+  .delta-bad { color: var(--bad); background: rgba(251,113,133,0.14); border: 1px solid rgba(251,113,133,0.35); }
+  .delta-even { color: var(--muted); background: rgba(142,160,198,0.10); border: 1px solid rgba(142,160,198,0.22); }
+  .splits-table td.num, .splits-table th.num { text-align: right; }
+  .splits-table tr.finish-row td { font-weight: 700; border-top: 1px solid var(--border); }
 </style>
 </head>
 <body>
@@ -139,6 +149,18 @@
     <div class="kpi"><div class="v pink" id="kEntropy">—</div><div class="k">Policy Entropy</div><div class="sub" id="kEntCoef">—</div></div>
     <div class="kpi"><div class="v" id="kCpu">—</div><div class="k">CPU Usage</div><div class="sub" id="kWorkers">—</div></div>
     <div class="kpi"><div class="v accent" id="kRam">—</div><div class="k">Job RAM</div><div class="sub" id="kRo">—</div></div>
+  </section>
+
+  <section class="card" id="splitsCard">
+    <h2>Speedrun Splits <span id="mSplitsBadge" class="muted">Session vs Initial</span></h2>
+    <table class="splits-table">
+      <thead>
+        <tr><th>Split</th><th class="num">Initial</th><th class="num">Current</th><th class="num">Delta</th></tr>
+      </thead>
+      <tbody id="mSplitsBody">
+        <tr><td colspan="4" class="muted">Loading splits…</td></tr>
+      </tbody>
+    </table>
   </section>
 
   <section class="charts-grid">
@@ -289,12 +311,93 @@ function drawMap(archive) {
   }
 }
 
+function fmtSplitSec(v) {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return '—';
+  const s = Number(v);
+  if (s >= 60) {
+    const m = Math.floor(s / 60);
+    const rem = (s - m * 60).toFixed(2).padStart(5, '0');
+    return `${m}:${rem}`;
+  }
+  return `${s.toFixed(2)}s`;
+}
+
+function renderSplitsCard(sessionPts, fallbackPts) {
+  const body = document.getElementById('mSplitsBody');
+  const badge = document.getElementById('mSplitsBadge');
+  const src = (sessionPts && sessionPts.length) ? sessionPts : (fallbackPts || []);
+  if (!src.length) {
+    body.innerHTML = '<tr><td colspan="4" class="muted">No session split data yet</td></tr>';
+    badge.textContent = 'Session vs Initial';
+    return;
+  }
+  const latest = src[src.length - 1];
+  const milestones = [
+    { key: '25', label: '25% Tower' },
+    { key: '50', label: '50% Tower' },
+    { key: '75', label: '75% Tower' },
+    { key: '100', label: '100% Finish', isFinish: true },
+  ];
+  let bestDeltaFinish = null;
+  const rowsHtml = milestones.map(m => {
+    let initVal = null;
+    for (const p of src) {
+      const sp = p.splits_sec || {};
+      let v = sp[m.key];
+      if ((v === null || v === undefined) && m.key === '100' && p.best_completion_frames) {
+        v = Number(p.best_completion_frames) / 60.0;
+      }
+      if (v !== null && v !== undefined && Number.isFinite(Number(v))) {
+        initVal = Number(v);
+        break;
+      }
+    }
+    const latestSp = latest.splits_sec || {};
+    let curVal = latestSp[m.key];
+    if ((curVal === null || curVal === undefined) && m.key === '100' && latest.best_completion_frames) {
+      curVal = Number(latest.best_completion_frames) / 60.0;
+    }
+    curVal = (curVal !== null && curVal !== undefined && Number.isFinite(Number(curVal))) ? Number(curVal) : null;
+
+    let deltaHtml = '<span class="muted">—</span>';
+    if (initVal !== null && curVal !== null) {
+      const d = curVal - initVal;
+      if (m.isFinish) bestDeltaFinish = d;
+      if (d < -0.005) {
+        deltaHtml = `<span class="delta-pill delta-good">${d.toFixed(2)}s</span>`;
+      } else if (d > 0.005) {
+        deltaHtml = `<span class="delta-pill delta-bad">+${d.toFixed(2)}s</span>`;
+      } else {
+        deltaHtml = `<span class="delta-pill delta-even">0.00s</span>`;
+      }
+    }
+    const cls = m.isFinish ? ' class="finish-row"' : '';
+    return `<tr${cls}>
+      <td>${m.label}</td>
+      <td class="num muted">${fmtSplitSec(initVal)}</td>
+      <td class="num">${fmtSplitSec(curVal)}</td>
+      <td class="num">${deltaHtml}</td>
+    </tr>`;
+  }).join('');
+  body.innerHTML = rowsHtml;
+
+  const modeTag = (latest.training_mode || 'standard').toUpperCase();
+  if (bestDeltaFinish !== null && bestDeltaFinish < -0.005) {
+    badge.innerHTML = `<span class="good">${bestDeltaFinish.toFixed(2)}s this session</span> · ${modeTag}`;
+  } else if (bestDeltaFinish !== null && bestDeltaFinish > 0.005) {
+    badge.innerHTML = `<span class="bad">+${bestDeltaFinish.toFixed(2)}s this session</span> · ${modeTag}`;
+  } else {
+    badge.textContent = `${modeTag} · Session vs Initial`;
+  }
+}
+
 async function refreshAll() {
   try {
-    const [telem, status, metrics, archive, runs] = await Promise.all([
+    const [telem, status, metrics, sessionMetrics, archive, runs] = await Promise.all([
       getJson('/api/telemetry'),
       getJson('/api/status'),
       getJson('/api/metrics?window=2h&max_points=240'),
+      getJson('/api/metrics?window=session&max_points=360').catch(() => ({ points: [] })),
       getJson('/api/archive_points').catch(() => null),
       getJson('/api/runs?limit=8').catch(() => ({ runs: [] })),
     ]);
@@ -321,6 +424,8 @@ async function refreshAll() {
     }
 
     const pts = metrics.points || [];
+    const sessPts = (sessionMetrics && sessionMetrics.points) ? sessionMetrics.points : [];
+    renderSplitsCard(sessPts, pts);
     const last = pts.length ? pts[pts.length - 1] : null;
     if (last) {
       const pb = Number(last.best_progress || 0);

@@ -174,5 +174,9 @@ def test_v7_dashboard_ui_and_alttco_readonly():
     for marker in ("ALTTCO TAS Control Center v7", "trMode", "trSrFresh", "rnSpeed", "Export Playback Speed"):
         assert marker in html
 
+    mon_html = client.get("/monitor").text
+    for marker in ("splitsCard", "mSplitsBody", "delta-good", "delta-bad", "renderSplitsCard"):
+        assert marker in mon_html
+
     ok, diff = verify_alttco_untouched()
     assert ok and diff["file_count"] == 421
