@@ -42,13 +42,46 @@ def probe_video(path: Path) -> dict[str, Any]:
     }
 
 
-def _transcode_avi_to_mp4(avi_path: Path, out_mp4: Path, crf: int = 18) -> None:
+def _build_atempo_chain(speed: float) -> str:
+    """Build chained FFmpeg atempo filter expression for any speed in [0.25, 8.0]."""
+    rem = float(speed)
+    stages: list[str] = []
+    while rem > 2.0 + 1e-6:
+        stages.append("atempo=2.0")
+        rem /= 2.0
+    while rem < 0.5 - 1e-6:
+        stages.append("atempo=0.5")
+        rem /= 0.5
+    stages.append(f"atempo={rem:.6f}")
+    return ",".join(stages)
+
+
+def _validate_playback_speed(speed: float) -> float:
+    spd = float(speed)
+    if not (0.25 <= spd <= 8.0):
+        raise ValueError(f"playback_speed must be between 0.25 and 8.0, got {spd}")
+    return spd
+
+
+def _transcode_avi_to_mp4(
+    avi_path: Path,
+    out_mp4: Path,
+    crf: int = 18,
+    playback_speed: float = 1.0,
+) -> None:
     """Transcode Godot Movie Maker AVI to crisp nearest-neighbor 1920x1080 @ 60fps H.264/AAC MP4."""
+    spd = _validate_playback_speed(playback_speed)
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     # Check if AVI has an audio stream; if not, fail loudly so audio sync issues are caught
     probe = probe_video(avi_path)
     if not probe["has_audio"]:
         raise RuntimeError(f"Godot Movie Maker AVI has no audio stream: {avi_path}")
+
+    vf = "scale=1920:1080:flags=neighbor"
+    af_args: list[str] = []
+    if abs(spd - 1.0) > 1e-3:
+        vf = f"setpts=PTS/{spd:.6f},{vf}"
+        af_args = ["-af", _build_atempo_chain(spd)]
 
     cmd = [
         FFMPEG_BIN,
@@ -56,9 +89,10 @@ def _transcode_avi_to_mp4(avi_path: Path, out_mp4: Path, crf: int = 18) -> None:
         "-i",
         str(avi_path),
         "-vf",
-        "scale=1920:1080:flags=neighbor",
+        vf,
         "-r",
         "60",
+        *af_args,
         "-c:v",
         "libx264",
         "-preset",
@@ -144,8 +178,10 @@ def render_single(
     pb_delta: str = "",
     extra_frames: int = 60,
     max_frames: int = 0,
+    playback_speed: float = 1.0,
 ) -> dict[str, Any]:
     """Render a single replay JSON to 1080p60 H.264/AAC MP4 with synced audio."""
+    spd = _validate_playback_speed(playback_speed)
     rp = Path(replay_path).resolve()
     data = load_replay(rp)
     out = Path(output_mp4) if output_mp4 else (RENDERS_DIR / f"{data.get('run_id', rp.stem)}.mp4")
@@ -165,7 +201,7 @@ def render_single(
             extra_frames=extra_frames,
             max_frames=max_frames,
         )
-        _transcode_avi_to_mp4(avi, out)
+        _transcode_avi_to_mp4(avi, out, playback_speed=spd)
 
     return probe_video(out)
 
@@ -175,8 +211,10 @@ def render_montage(
     output_mp4: Path,
     hud: bool = True,
     max_frames_per_clip: int = 0,
+    playback_speed: float = 1.0,
 ) -> dict[str, Any]:
     """Render a Progression Montage concatenating multiple replays into one 1080p60 MP4."""
+    spd = _validate_playback_speed(playback_speed)
     if not replay_paths:
         raise ValueError("render_montage requires at least 1 replay")
     out = Path(output_mp4).resolve()
@@ -209,7 +247,7 @@ def render_montage(
                 extra_frames=30,
                 max_frames=max_frames_per_clip,
             )
-            _transcode_avi_to_mp4(avi, mp4)
+            _transcode_avi_to_mp4(avi, mp4, playback_speed=spd)
             clip_paths.append(mp4)
 
         concat_txt = tdir / "concat.txt"
@@ -271,8 +309,10 @@ def render_ghosts(
     output_mp4: Path,
     hud: bool = True,
     max_frames: int = 0,
+    playback_speed: float = 1.0,
 ) -> dict[str, Any]:
     """Render a Ghost-Swarm / Race MP4 (2-50 translucent ghosts, including human replays)."""
+    spd = _validate_playback_speed(playback_speed)
     lead_abs = Path(lead_replay).resolve()
     lead_data = load_replay(lead_abs)
     out = Path(output_mp4).resolve()
@@ -309,7 +349,7 @@ def render_ghosts(
             extra_frames=60,
             max_frames=max_frames,
         )
-        _transcode_avi_to_mp4(avi, out)
+        _transcode_avi_to_mp4(avi, out, playback_speed=spd)
 
     return probe_video(out)
 

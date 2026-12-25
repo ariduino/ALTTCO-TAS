@@ -152,8 +152,11 @@ def compute_adaptive_coefs(
     no_improve_iters: int,
     last_entropy: float,
     speedrun_mode: bool,
+    dedicated_speedrun: bool = False,
 ) -> tuple[float, float]:
     """Compute adaptive (ent_coef, rnd_coef) with plateau exploration boost (pre-completion only)."""
+    if dedicated_speedrun:
+        return 0.002, 0.03
     if speedrun_mode:
         return 0.004, 0.05
     plateau_factor = min(1.0, max(0.0, (no_improve_iters - 150) / 300.0))
@@ -440,6 +443,8 @@ def train_stage1(
     resnap_every_iters: int = 50,
     max_archive_prefix_frames: int = DEFAULT_MAX_ARCHIVE_PREFIX_FRAMES,
     async_ppo: bool = True,
+    training_mode: str = "standard",
+    speedrun_fresh_archive: bool = True,
 ) -> dict[str, Any]:
     """Run Stage 1 PPO + RND + Go-Explore training with multi-condition stop rules."""
     console = Console()
@@ -481,9 +486,14 @@ def train_stage1(
     if not stop_desc:
         stop_desc.append("until_stopped")
 
+    eff_training_mode = "speedrun" if str(training_mode).lower() == "speedrun" else "standard"
+    dedicated_speedrun = eff_training_mode == "speedrun"
+    if dedicated_speedrun and eval_every_iters > 0:
+        eval_every_iters = min(eval_every_iters, 15)
+
     console.print(
-        f"[bold green]Stage 1 PPO Training[/] | preset=[cyan]{preset}[/] "
-        f"workers=[cyan]{n_workers}[/]x{apw}={n_workers * apw} agents | "
+        f"[bold green]Stage 1 PPO Training[/] | mode=[magenta]{eff_training_mode.upper()}[/] | "
+        f"preset=[cyan]{preset}[/] workers=[cyan]{n_workers}[/]x{apw}={n_workers * apw} agents | "
         f"device=[cyan]{eff_mode}[/] (rollout={rollout_dev}, train={train_dev}) | "
         f"RAM cap={max_ram_gb:.1f} GB | stop=[yellow]{', '.join(stop_desc)}[/]"
     )
@@ -508,7 +518,7 @@ def train_stage1(
     frontier_peak_prog = best_progress
     best_completion_frames = curator.best_completion_frames
     last_best_ep: dict[str, Any] | None = None
-    cur_action_repeat = max(1, action_repeat)
+    cur_action_repeat = 1 if dedicated_speedrun else max(1, action_repeat)
 
     resume_env_state: dict[str, Any] | None = None
     ckpt_bfs_ver = level_map.bfs_version
@@ -549,7 +559,7 @@ def train_stage1(
         if ckpt.get("best_completion_frames") is not None:
             bcf = int(ckpt["best_completion_frames"])
             best_completion_frames = bcf if best_completion_frames is None else min(best_completion_frames, bcf)
-        cur_action_repeat = int(ckpt.get("action_repeat", cur_action_repeat))
+        cur_action_repeat = 1 if dedicated_speedrun else int(ckpt.get("action_repeat", cur_action_repeat))
         arch_n = len(resume_env_state.get("archive", [])) if isinstance(resume_env_state, dict) else 0
         console.print(
             f"[yellow]Resumed from {ckpt_path} at step {start_step:,}, iter {iteration}"
@@ -689,6 +699,7 @@ def train_stage1(
             "best_completion_frames": best_completion_frames,
             "bfs_version": level_map.bfs_version,
             "snapshot_version": SNAPSHOT_VERSION,
+            "training_mode": eff_training_mode,
             "action_repeat": cur_action_repeat,
             "preset": preset,
             "workers": n_workers,
@@ -942,13 +953,28 @@ def train_stage1(
             agents_per_worker=apw,
             max_episode_frames=episode_max_frames,
             frontier_prob=frontier_prob,
-            action_repeat=cur_action_repeat,
+            action_repeat=1 if dedicated_speedrun else cur_action_repeat,
             seed=seed,
             level_map=level_map,
             max_archive_prefix_frames=max_archive_prefix_frames,
+            training_mode=eff_training_mode,
         ) as env:
             if resume_env_state is not None:
-                if snapshot_upgraded:
+                if dedicated_speedrun and speedrun_fresh_archive:
+                    # Shed slow legacy exploration prefixes while keeping weights, RND, visit_counts & PB target;
+                    # archive immediately rebuilds clean, fast Frame-0 splits across all 10 tower bands.
+                    env.load_resume_state(
+                        {
+                            "visit_counts": resume_env_state.get("visit_counts", {}),
+                            "best_split_frames": resume_env_state.get("best_split_frames", {}),
+                        },
+                        rescore_bfs=False,
+                    )
+                    console.print(
+                        "[bold magenta]Dedicated Speedrun Mode:[/] starting fresh Frame-0 split archive "
+                        "(keeping trained policy/RND weights & PB target) so fast 0->100% climbs replace legacy stalls."
+                    )
+                elif snapshot_upgraded:
                     # Restore visit_counts only; drop drifted v2 archive blobs and re-seed from verified AI runs
                     env.load_resume_state({"visit_counts": resume_env_state.get("visit_counts", {})}, rescore_bfs=False)
                     idx_runs = load_index(get_runs_index_path()).get("runs", [])
@@ -1028,7 +1054,10 @@ def train_stage1(
 
                 # Adaptive plateau entropy & curiosity boost (pre-completion only; Speedrun Mode stays sharp)
                 ent_coef, rnd_coef = compute_adaptive_coefs(
-                    no_improve_iters, last_iter_entropy, speedrun_mode_active
+                    no_improve_iters,
+                    last_iter_entropy,
+                    speedrun_mode_active,
+                    dedicated_speedrun=dedicated_speedrun,
                 )
 
                 t_iter = time.perf_counter()
@@ -1328,6 +1357,8 @@ def train_stage1(
                     "job_cpu_cores": round(job_cpu_cores, 2),
                     "host_cpu_pct": round(host_cpu_pct, 1),
                     "device": eff_mode,
+                    "training_mode": eff_training_mode,
+                    "splits_sec": env.split_summary_sec(),
                     "workers": n_workers,
                     "agents_per_worker": apw,
                     "minibatch_size": last_mb_used,

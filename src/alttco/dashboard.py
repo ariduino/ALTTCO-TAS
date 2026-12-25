@@ -34,7 +34,7 @@ from .replay import filter_index_runs, load_index, load_replay
 from .renderer import probe_video, watch_replay
 from .sync import verify_alttco_untouched
 
-app = FastAPI(title="ALTTCO TAS Control Center", version="6.0.0")
+app = FastAPI(title="ALTTCO TAS Control Center", version="7.0.0")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
@@ -180,6 +180,8 @@ class TrainStartRequest(BaseModel):
     max_ram_gb: float = DEFAULT_MAX_RAM_GB
     no_caffeinate: bool = False
     seed: int = 42
+    training_mode: str = "standard"  # "standard" | "speedrun"
+    speedrun_fresh_archive: bool = True
     auto_polish: AutoPolishConfig | None = None
 
 
@@ -208,11 +210,13 @@ class RenderSingleRequest(BaseModel):
     hud: bool = True
     extra_frames: int = 60
     max_frames: int = 0
+    playback_speed: float = Field(default=1.0, ge=0.25, le=8.0)
 
 
 class RenderLegacyRequest(BaseModel):
     hud: bool = True
     max_frames: int = 0
+    playback_speed: float = Field(default=1.0, ge=0.25, le=8.0)
 
 
 class RenderMontageRequest(BaseModel):
@@ -221,6 +225,7 @@ class RenderMontageRequest(BaseModel):
     output_name: str | None = None
     hud: bool = True
     max_frames_per_clip: int = 0
+    playback_speed: float = Field(default=1.0, ge=0.25, le=8.0)
 
 
 class RenderGhostsRequest(BaseModel):
@@ -229,6 +234,7 @@ class RenderGhostsRequest(BaseModel):
     output_name: str | None = None
     hud: bool = True
     max_frames: int = 0
+    playback_speed: float = Field(default=1.0, ge=0.25, le=8.0)
 
 
 def _load_dash_cfg() -> dict[str, Any]:
@@ -282,7 +288,7 @@ def api_health(request: Request) -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "alttco-tas",
-        "version": "6.0.0",
+        "version": "7.0.0",
         "lan_ip": lan_ip,
         "lan_monitor_url": f"http://{lan_ip}:{port}/monitor" if lan_ip else None,
         "time": time.time(),
@@ -592,6 +598,7 @@ def api_train_start(req: TrainStartRequest) -> dict[str, Any]:
     if req.patience_iters is not None and req.patience_iters > 0:
         args.extend(["--patience-iters", str(int(req.patience_iters))])
 
+    eff_mode = "speedrun" if str(req.training_mode).lower() == "speedrun" else "standard"
     args.extend(
         [
             "--rollout-len", str(int(req.rollout_len)),
@@ -600,6 +607,8 @@ def api_train_start(req: TrainStartRequest) -> dict[str, Any]:
             "--frontier-prob", str(float(req.frontier_prob)),
             "--max-ram-gb", str(float(req.max_ram_gb)),
             "--seed", str(int(req.seed)),
+            "--mode", eff_mode,
+            "--speedrun-fresh-archive" if req.speedrun_fresh_archive else "--speedrun-keep-archive",
         ]
     )
     if req.no_caffeinate:
@@ -626,7 +635,8 @@ def api_train_start(req: TrainStartRequest) -> dict[str, Any]:
             "no_caffeinate": req.no_caffeinate,
         }
 
-    label = f"Train ({req.preset}{f', {req.cores}c' if req.cores else ''}{', resume' if req.resume else ''})"
+    mode_tag = "Speedrun" if eff_mode == "speedrun" else "Train"
+    label = f"{mode_tag} ({req.preset}{f', {req.cores}c' if req.cores else ''}{', resume' if req.resume else ''})"
     return _start_or_409(kind="train", cli_args=args, label=label, config=req.model_dump(), auto_polish=ap_cfg)
 
 
@@ -701,6 +711,7 @@ def api_render_single(req: RenderSingleRequest) -> dict[str, Any]:
         "-o", str(out_path),
         "--hud" if req.hud else "--no-hud",
         "--extra-frames", str(max(0, int(req.extra_frames))),
+        "--speed", str(float(req.playback_speed)),
     ]
     if req.max_frames > 0:
         args.extend(["--max-frames", str(int(req.max_frames))])
@@ -723,7 +734,11 @@ def api_render_montage(req: RenderMontageRequest) -> dict[str, Any]:
         for rid in req.run_ids:
             _, rpath = _resolve_run_file(rid)
             args.append(str(rpath))
-    args.extend(["-o", str(out_path), "--hud" if req.hud else "--no-hud"])
+    args.extend([
+        "-o", str(out_path),
+        "--hud" if req.hud else "--no-hud",
+        "--speed", str(float(req.playback_speed)),
+    ])
     if req.max_frames_per_clip > 0:
         args.extend(["--max-frames-per-clip", str(int(req.max_frames_per_clip))])
     return _start_or_409(
@@ -754,6 +769,7 @@ def api_render_ghosts(req: RenderGhostsRequest) -> dict[str, Any]:
         "render", "ghosts", str(lead_path), *ghost_paths,
         "-o", str(out_path),
         "--hud" if req.hud else "--no-hud",
+        "--speed", str(float(req.playback_speed)),
     ]
     if req.max_frames > 0:
         args.extend(["--max-frames", str(int(req.max_frames))])

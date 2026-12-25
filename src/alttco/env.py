@@ -186,12 +186,46 @@ class GoExploreArchive:
                         break
         return pool
 
-    def sample(self, best_completion_frames: int | None = None) -> ArchiveCell | None:
+    def sample(
+        self,
+        best_completion_frames: int | None = None,
+        speedrun_mode: bool = False,
+        band_weights: list[float] | None = None,
+    ) -> ArchiveCell | None:
         if not self.cells:
             return None
         items = list(self.cells.values())
 
-        # Post-completion Speedrun Mode: prioritize fastest-pace split points that can beat PB
+        # Dedicated Speedrun Mode (v7): 10-band slow-split-weighted pace sampling across 0-100%
+        if speedrun_mode:
+            if best_completion_frames is not None:
+                fast_items = [c for c in items if len(c.action_prefix) < best_completion_frames]
+                if fast_items:
+                    items = fast_items
+            bands: dict[int, list[ArchiveCell]] = {}
+            for c in items:
+                b = max(0, min(9, int(c.progress_pct // 10.0)))
+                bands.setdefault(b, []).append(c)
+            pop_bands = sorted(bands.keys())
+            b_weights = [
+                max(0.25, float(band_weights[b])) if (band_weights and b < len(band_weights)) else 1.0
+                for b in pop_bands
+            ]
+            chosen_band = self.rng.choices(pop_bands, weights=b_weights, k=1)[0]
+            band_items = bands[chosen_band]
+            gnd = [c for c in band_items if c.state.get("on_floor")]
+            cand_pool = gnd if gnd else band_items
+            cand_pool.sort(key=lambda c: (len(c.action_prefix), -c.progress_pct))
+            top_k = cand_pool[: min(12, len(cand_pool))]
+            weights = [
+                max(0.05, (1.4 if not c.state.get("is_frozen") else 0.75) / math.sqrt(c.visits))
+                for c in top_k
+            ]
+            chosen = self.rng.choices(top_k, weights=weights, k=1)[0]
+            chosen.visits += 1
+            return chosen
+
+        # Post-completion Auto-Speedrun inside Standard Mode: prioritize fastest-pace split points
         if best_completion_frames is not None:
             fast_items = [c for c in items if len(c.action_prefix) < best_completion_frames]
             if fast_items:
@@ -301,36 +335,68 @@ class GoExploreArchive:
             "points": pts,
         }
 
-    def export_state(self, max_save: int = 2048) -> list[dict[str, Any]]:
+    def export_state(self, max_save: int = 2048, speedrun_mode: bool = False) -> list[dict[str, Any]]:
         """Serialize top archive cells with compact `bytes` action prefixes.
 
-        Reserves leading-edge grounded (`on_floor=True`) cells first so mid-air cells
-        never crowd grounded platforms out of checkpoints, then top overall frontier,
-        then fills the remainder by (score, progress_pct).
+        In Dedicated Speedrun Mode, reserves slots evenly across all 10 progress bands
+        (fastest-prefix grounded cells first) so fast 0-60% splits are never evicted.
+        In Standard Mode, reserves leading-edge grounded frontier cells first.
         """
         values = list(self.cells.values())
-        grounded = [c for c in values if c.state.get("on_floor")]
-        lead_gnd_k = min(192, max_save // 2, len(grounded))
-        lead_gnd = sorted(grounded, key=lambda c: (c.progress_pct, c.score), reverse=True)[:lead_gnd_k]
-        seen = {c.key for c in lead_gnd}
-        lead_all_k = min(128, max(0, max_save - len(lead_gnd)))
-        lead_all = sorted(
-            (c for c in values if c.key not in seen),
-            key=lambda c: (c.progress_pct, c.score),
-            reverse=True,
-        )[:lead_all_k]
-        seen.update(c.key for c in lead_all)
-        rem = max(0, max_save - len(lead_gnd) - len(lead_all))
-        rest = (
-            sorted(
+        if speedrun_mode and values:
+            bands: dict[int, list[ArchiveCell]] = {}
+            for c in values:
+                b = max(0, min(9, int(c.progress_pct // 10.0)))
+                bands.setdefault(b, []).append(c)
+            per_band = max(1, max_save // 10)
+            chosen: list[ArchiveCell] = []
+            seen: set[tuple[int, int, int, int]] = set()
+            for b in range(10):
+                b_items = bands.get(b, [])
+                if not b_items:
+                    continue
+                b_items.sort(
+                    key=lambda c: (
+                        0 if c.state.get("on_floor") else 1,
+                        len(c.action_prefix),
+                        -c.progress_pct,
+                    )
+                )
+                for c in b_items[:per_band]:
+                    if c.key not in seen:
+                        chosen.append(c)
+                        seen.add(c.key)
+            rem = max(0, max_save - len(chosen))
+            if rem > 0:
+                rest = sorted(
+                    (c for c in values if c.key not in seen),
+                    key=lambda c: (len(c.action_prefix), -c.progress_pct),
+                )[:rem]
+                chosen.extend(rest)
+            items = chosen[:max_save]
+        else:
+            grounded = [c for c in values if c.state.get("on_floor")]
+            lead_gnd_k = min(192, max_save // 2, len(grounded))
+            lead_gnd = sorted(grounded, key=lambda c: (c.progress_pct, c.score), reverse=True)[:lead_gnd_k]
+            seen = {c.key for c in lead_gnd}
+            lead_all_k = min(128, max(0, max_save - len(lead_gnd)))
+            lead_all = sorted(
                 (c for c in values if c.key not in seen),
-                key=lambda c: (c.score, c.progress_pct),
+                key=lambda c: (c.progress_pct, c.score),
                 reverse=True,
-            )[:rem]
-            if rem > 0
-            else []
-        )
-        items = lead_gnd + lead_all + rest
+            )[:lead_all_k]
+            seen.update(c.key for c in lead_all)
+            rem = max(0, max_save - len(lead_gnd) - len(lead_all))
+            rest = (
+                sorted(
+                    (c for c in values if c.key not in seen),
+                    key=lambda c: (c.score, c.progress_pct),
+                    reverse=True,
+                )[:rem]
+                if rem > 0
+                else []
+            )
+            items = lead_gnd + lead_all + rest
         return [
             {
                 "key": c.key,
@@ -378,6 +444,7 @@ class GodotVecEnv:
         level_map: LevelMap | None = None,
         max_archive_prefix_frames: int = DEFAULT_MAX_ARCHIVE_PREFIX_FRAMES,
         no_progress_frames: int = 1200,
+        training_mode: str = "standard",
     ) -> None:
         self.num_workers = max(1, int(num_workers))
         self.agents_per_worker = max(1, int(agents_per_worker))
@@ -386,10 +453,12 @@ class GodotVecEnv:
         self.max_archive_prefix_frames = max(1, int(max_archive_prefix_frames))
         self.frontier_budget_frames = min(max_episode_frames, 2400)
         self.no_progress_frames = max(120, min(max_episode_frames, int(no_progress_frames)))
+        self.training_mode: str = "speedrun" if str(training_mode).lower() == "speedrun" else "standard"
         self.best_completion_frames: int | None = None
+        self.best_split_frames: dict[int, int] = {}
         self.last_godot_ipc_s: float = 0.0
         self.frontier_prob = frontier_prob
-        self.action_repeat = max(1, int(action_repeat))
+        self.action_repeat = 1 if self.training_mode == "speedrun" else max(1, int(action_repeat))
         self.level_map = level_map or LevelMap()
         self.rng = random.Random(seed)
 
@@ -418,12 +487,38 @@ class GodotVecEnv:
         self.respawn_count: int = 0
         self.respawn_events: list[dict[str, Any]] = []
 
-        # Reward weights (dynamically sharpened once first completion is achieved)
+        # Reward weights (dynamically sharpened in Speedrun Mode)
         self.w_prog = 0.05
-        self.w_time = 0.002
-        self.w_count_novelty = 0.15
+        self.w_time = 0.007 if self.training_mode == "speedrun" else 0.002
+        self.w_count_novelty = 0.03 if self.training_mode == "speedrun" else 0.15
+        self.w_vel = 0.015 if self.training_mode == "speedrun" else 0.0
+        self.w_idle_socd = 0.004 if self.training_mode == "speedrun" else 0.0
         self.completion_base = 50.0
         self.completion_speed_bonus = 500.0
+
+    def band_sampling_weights(self) -> list[float]:
+        """Compute per-10%-band sampling weights emphasizing slow tower segments."""
+        weights: list[float] = []
+        for b in range(10):
+            hi_pct = (b + 1) * 10
+            lo_pct = b * 10
+            f_hi = self.best_split_frames.get(hi_pct)
+            f_lo = 0 if lo_pct == 0 else self.best_split_frames.get(lo_pct)
+            if f_hi is not None and f_lo is not None and f_hi > f_lo:
+                seg_sec = (f_hi - f_lo) / float(PHYSICS_HZ)
+                # Slow 25s bands get ~4x weight vs fast 5s bands; floor 1.0 keeps every band active
+                weights.append(max(1.0, min(6.0, seg_sec / 5.0)))
+            else:
+                weights.append(2.0)
+        return weights
+
+    def split_summary_sec(self) -> dict[str, float | None]:
+        """Return compact 25/50/75/100% fastest split arrival times in seconds."""
+        out: dict[str, float | None] = {}
+        for m in (25, 50, 75, 100):
+            f = self.best_split_frames.get(m)
+            out[str(m)] = round(f / float(PHYSICS_HZ), 2) if f is not None else None
+        return out
 
     def set_speedrun_target(self, best_completion_frames: int | None) -> int:
         """Activate/update post-completion speedrun optimization mode.
@@ -434,8 +529,11 @@ class GodotVecEnv:
         if best_completion_frames is None or best_completion_frames <= 0:
             return 0
         self.best_completion_frames = int(best_completion_frames)
-        self.w_time = 0.006
-        self.w_count_novelty = 0.04
+        prev_100 = self.best_split_frames.get(100)
+        if prev_100 is None or self.best_completion_frames < prev_100:
+            self.best_split_frames[100] = self.best_completion_frames
+        self.w_time = 0.007 if self.training_mode == "speedrun" else 0.006
+        self.w_count_novelty = 0.03 if self.training_mode == "speedrun" else 0.04
         return self.archive.prune_slower_than(self.best_completion_frames)
 
     @property
@@ -660,8 +758,13 @@ class GodotVecEnv:
         vys = np.fromiter((s["vy"] for s in states), dtype=np.float32, count=n)
         completed_arr = np.fromiter((bool(s["completed"]) for s in states), dtype=bool, count=n)
 
-        # Vectorized BFS distance, progress %, speed, solid-clip, and anomaly checks
-        dpx_arr = lm.query_dist_batch(xs, ys)
+        # Vectorized BFS distance (and downhill gradient in Dedicated Speedrun Mode)
+        dedicated_sr = self.training_mode == "speedrun"
+        if dedicated_sr:
+            dpx_arr, gdx_arr, gdy_arr = lm.query_dist_and_grad_batch(xs, ys)
+        else:
+            dpx_arr = lm.query_dist_batch(xs, ys)
+            gdx_arr = gdy_arr = None
         if lm.spawn_dist_px > 1e-6:
             prog_arr = np.clip((1.0 - dpx_arr / float(lm.spawn_dist_px)) * 100.0, 0.0, 100.0).astype(np.float32)
         else:
@@ -686,12 +789,19 @@ class GodotVecEnv:
             | (xs > lm.wb_right + 2.0)
         )
 
-        # Vectorized high-water-mark BFS progress & Speedrun Mode time pressure
-        speedrun_active = self.best_completion_frames is not None
+        # Vectorized high-water-mark BFS progress & Speedrun Mode velocity/action shaping
+        speedrun_active = dedicated_sr or (self.best_completion_frames is not None)
         rewards = np.full(n, -self.w_time * rep, dtype=np.float32)
         improved_mask = dpx_arr < self.ep_best_dist
         gain_px_arr = np.where(improved_mask, self.ep_best_dist - dpx_arr, np.float32(0.0))
         rewards += np.float32(self.w_prog) * gain_px_arr
+        if dedicated_sr and gdx_arr is not None and gdy_arr is not None:
+            # Reward continuous downhill momentum along BFS path & discourage L+R SOCD / idle hesitation
+            vel_align = np.maximum(np.float32(0.0), (vxs * gdx_arr + vys * gdy_arr) * np.float32(1.0 / 120.0))
+            rewards += np.float32(self.w_vel * rep) * np.minimum(vel_align, np.float32(2.5))
+            acts_u8 = np.asarray(actions, dtype=np.uint8) & np.uint8(7)
+            socd_or_idle = (acts_u8 == 0) | (acts_u8 == 3) | (acts_u8 == 7) | (spd_arr < 5.0)
+            rewards -= np.where(socd_or_idle, np.float32(self.w_idle_socd * rep), np.float32(0.0))
         self.ep_best_dist = np.where(improved_mask, dpx_arr, self.ep_best_dist)
         self.ep_best_prog = np.maximum(self.ep_best_prog, prog_arr)
 
@@ -760,6 +870,16 @@ class GodotVecEnv:
                     if interesting or cnt == 1 or wants_floor_upgrade:
                         snap_candidates.append((i, st, dpx, prog, interesting))
 
+            # 5% Split PB tracking & bonus in Dedicated Speedrun Mode
+            if dedicated_sr and prog >= 5.0 and cur_frame > 0:
+                m_band = min(100, int(prog // 5.0) * 5)
+                prev_sf = self.best_split_frames.get(m_band)
+                if prev_sf is None or cur_frame < prev_sf:
+                    saved_f = (prev_sf - cur_frame) if prev_sf is not None else 0
+                    self.best_split_frames[m_band] = cur_frame
+                    if prev_sf is not None and saved_f > 0:
+                        rew_extra += min(8.0, 2.0 + 0.15 * float(saved_f))
+
             # Completion bonus (with extra PB-beating reward in Speedrun Mode)
             if completed:
                 cur_f = int(self.ep_frames[i])
@@ -805,8 +925,7 @@ class GodotVecEnv:
                 wid, aid = self._split_idx(i)
                 to_reset_by_worker.setdefault(wid, []).append(aid)
 
-        # Capture top-6 highest-progress Go-Explore snapshots before resetting
-        # (sorting prevents low-index spawn agents from crowding out frontier breakthroughs!)
+        # Capture top-6 highest-progress Go-Explore snapshots in PARALLEL across workers (v7)
         if len(snap_candidates) > 6:
             snap_candidates.sort(
                 key=lambda item: (
@@ -817,37 +936,61 @@ class GodotVecEnv:
             )
             snap_candidates = snap_candidates[:6]
 
+        snaps_by_worker: dict[int, list[tuple[int, int, dict[str, Any], float, float, bool]]] = {}
         for env_i, st, dpx, prog, interesting in snap_candidates:
             if dones[env_i]:
                 continue
             wid, aid = self._split_idx(env_i)
-            try:
-                t_s0 = time.perf_counter()
-                blob = self.workers[wid].snapshot(aid)
-                t_ipc_total += time.perf_counter() - t_s0
-                self.archive.maybe_add(
-                    st,
-                    blob,
-                    self.ep_actions[env_i],
-                    dpx,
-                    prog,
-                    interesting,
-                    best_completion_frames=self.best_completion_frames,
-                )
-            except (TimeoutError, ConnectionError, OSError) as exc:
-                r_states = self._respawn_worker(wid, reason=exc)
-                base = wid * self.agents_per_worker
-                for r_aid in range(self.agents_per_worker):
-                    states[base + r_aid] = r_states[r_aid]
-                to_reset_by_worker.pop(wid, None)
-            except Exception:
-                pass
+            snaps_by_worker.setdefault(wid, []).append((env_i, aid, st, dpx, prog, interesting))
 
-        # Reset finished envs (~(1-frontier_prob) spawn, ~frontier_prob sampled Go-Explore frontier)
+        if snaps_by_worker:
+            def _snap_worker(w_id: int, items_w: list[tuple[int, int, dict[str, Any], float, float, bool]]):
+                out_w: list[tuple[int, bytes, dict[str, Any], float, float, bool]] = []
+                for e_i, a_id, st_w, dpx_w, prog_w, intr_w in items_w:
+                    blob_w = self.workers[w_id].snapshot(a_id)
+                    out_w.append((e_i, blob_w, st_w, dpx_w, prog_w, intr_w))
+                return out_w
+
+            t_s0 = time.perf_counter()
+            if len(snaps_by_worker) == 1:
+                wid_only, items_only = next(iter(snaps_by_worker.items()))
+                snap_futs = [(wid_only, None, items_only)]
+            else:
+                snap_futs = [
+                    (w_id, self._executor.submit(_snap_worker, w_id, items_w), items_w)
+                    for w_id, items_w in snaps_by_worker.items()
+                ]
+            for w_id, fut, items_w in snap_futs:
+                try:
+                    res_w = _snap_worker(w_id, items_w) if fut is None else fut.result()
+                    for e_i, blob_w, st_w, dpx_w, prog_w, intr_w in res_w:
+                        self.archive.maybe_add(
+                            st_w,
+                            blob_w,
+                            self.ep_actions[e_i],
+                            dpx_w,
+                            prog_w,
+                            intr_w,
+                            best_completion_frames=self.best_completion_frames,
+                        )
+                except (TimeoutError, ConnectionError, OSError) as exc:
+                    r_states = self._respawn_worker(w_id, reason=exc)
+                    base = w_id * self.agents_per_worker
+                    for r_aid in range(self.agents_per_worker):
+                        states[base + r_aid] = r_states[r_aid]
+                    to_reset_by_worker.pop(w_id, None)
+                except Exception:
+                    pass
+            t_ipc_total += time.perf_counter() - t_s0
+
+        # Reset finished envs in PARALLEL across workers (v7):
+        # Pre-sample cells deterministically on main thread, then fan out restore/reset IPC concurrently.
         if to_reset_by_worker:
+            b_weights = self.band_sampling_weights() if dedicated_sr else None
+            reset_plans: dict[int, tuple[list[tuple[int, int, ArchiveCell]], list[int]]] = {}
             for wid, aids in to_reset_by_worker.items():
-                spawn_aids: list[int] = []
-                worker_died = False
+                restores_w: list[tuple[int, int, ArchiveCell]] = []
+                spawns_w: list[int] = []
                 for aid in aids:
                     env_i = wid * self.agents_per_worker + aid
                     use_frontier = (
@@ -856,56 +999,77 @@ class GodotVecEnv:
                         and self.rng.random() < self.frontier_prob
                     )
                     if use_frontier:
-                        cell = self.archive.sample(best_completion_frames=self.best_completion_frames)
+                        cell = self.archive.sample(
+                            best_completion_frames=self.best_completion_frames,
+                            speedrun_mode=dedicated_sr,
+                            band_weights=b_weights,
+                        )
                         if cell is not None:
-                            try:
-                                t_r0 = time.perf_counter()
-                                ok = self.workers[wid].restore(aid, cell.blob)
-                                t_ipc_total += time.perf_counter() - t_r0
-                            except (TimeoutError, ConnectionError, OSError) as exc:
-                                r_states = self._respawn_worker(wid, reason=exc)
-                                base = wid * self.agents_per_worker
-                                for r_aid in range(self.agents_per_worker):
-                                    states[base + r_aid] = r_states[r_aid]
-                                worker_died = True
-                                break
-                            if ok:
-                                self.ep_actions[env_i] = bytearray(cell.action_prefix)
-                                self.ep_frames[env_i] = len(cell.action_prefix)
-                                self.ep_steps_since_reset[env_i] = 0
-                                self.ep_frames_since_progress[env_i] = 0
-                                self.ep_best_dist[env_i] = cell.best_dist_px
-                                self.ep_best_prog[env_i] = cell.progress_pct
-                                self.ep_from_frontier[env_i] = True
-                                self.ep_max_speed[env_i] = 0.0
-                                self.ep_had_anomaly_hint[env_i] = False
-                                if cell.state:
-                                    restored_st = _compact_state(cell.state)
-                                    restored_st["frame"] = len(cell.action_prefix)
-                                    restored_st["completed"] = False
-                                    restored_st["just_completed"] = False
-                                    states[env_i] = restored_st
-                                continue
-                    spawn_aids.append(aid)
+                            restores_w.append((aid, env_i, cell))
+                            continue
+                    spawns_w.append(aid)
+                reset_plans[wid] = (restores_w, spawns_w)
 
-                if worker_died:
+            def _exec_reset_worker(
+                w_id: int,
+                restores_w: list[tuple[int, int, ArchiveCell]],
+                spawns_w: list[int],
+            ) -> tuple[list[tuple[int, int, ArchiveCell]], list[int], list[dict[str, Any]] | None]:
+                ok_restores: list[tuple[int, int, ArchiveCell]] = []
+                final_spawns = list(spawns_w)
+                for a_id, e_i, cell_w in restores_w:
+                    ok = self.workers[w_id].restore(a_id, cell_w.blob)
+                    if ok:
+                        ok_restores.append((a_id, e_i, cell_w))
+                    else:
+                        final_spawns.append(a_id)
+                r_states_w = self.workers[w_id].reset(final_spawns) if final_spawns else None
+                return ok_restores, final_spawns, r_states_w
+
+            t_r0 = time.perf_counter()
+            if len(reset_plans) == 1:
+                wid_only, (rest_only, sp_only) = next(iter(reset_plans.items()))
+                reset_futs = [(wid_only, None, rest_only, sp_only)]
+            else:
+                reset_futs = [
+                    (w_id, self._executor.submit(_exec_reset_worker, w_id, rest_w, sp_w), rest_w, sp_w)
+                    for w_id, (rest_w, sp_w) in reset_plans.items()
+                ]
+            for w_id, fut, rest_w, sp_w in reset_futs:
+                try:
+                    ok_restores, final_spawns, r_states_w = (
+                        _exec_reset_worker(w_id, rest_w, sp_w) if fut is None else fut.result()
+                    )
+                except (TimeoutError, ConnectionError, OSError) as exc:
+                    r_states = self._respawn_worker(w_id, reason=exc)
+                    base = w_id * self.agents_per_worker
+                    for r_aid in range(self.agents_per_worker):
+                        states[base + r_aid] = r_states[r_aid]
                     continue
 
-                if spawn_aids:
-                    try:
-                        t_r0 = time.perf_counter()
-                        r_states = self.workers[wid].reset(spawn_aids)
-                        t_ipc_total += time.perf_counter() - t_r0
-                    except (TimeoutError, ConnectionError, OSError) as exc:
-                        r_states = self._respawn_worker(wid, reason=exc)
-                        base = wid * self.agents_per_worker
-                        for r_aid in range(self.agents_per_worker):
-                            states[base + r_aid] = r_states[r_aid]
-                        continue
-                    for aid in spawn_aids:
-                        env_i = wid * self.agents_per_worker + aid
+                for _a_id, env_i, cell in ok_restores:
+                    self.ep_actions[env_i] = bytearray(cell.action_prefix)
+                    self.ep_frames[env_i] = len(cell.action_prefix)
+                    self.ep_steps_since_reset[env_i] = 0
+                    self.ep_frames_since_progress[env_i] = 0
+                    self.ep_best_dist[env_i] = cell.best_dist_px
+                    self.ep_best_prog[env_i] = cell.progress_pct
+                    self.ep_from_frontier[env_i] = True
+                    self.ep_max_speed[env_i] = 0.0
+                    self.ep_had_anomaly_hint[env_i] = False
+                    if cell.state:
+                        restored_st = _compact_state(cell.state)
+                        restored_st["frame"] = len(cell.action_prefix)
+                        restored_st["completed"] = False
+                        restored_st["just_completed"] = False
+                        states[env_i] = restored_st
+
+                if final_spawns and r_states_w is not None:
+                    for aid in final_spawns:
+                        env_i = w_id * self.agents_per_worker + aid
                         self._clear_env_slot(env_i)
-                        states[env_i] = r_states[aid]
+                        states[env_i] = r_states_w[aid]
+            t_ipc_total += time.perf_counter() - t_r0
 
         self.last_godot_ipc_s = t_ipc_total
         obs = self.level_map.build_observations(states)
@@ -920,9 +1084,13 @@ class GodotVecEnv:
         else:
             vc = dict(vc)
         return {
-            "archive": self.archive.export_state(max_save=max_archive_cells),
+            "archive": self.archive.export_state(
+                max_save=max_archive_cells,
+                speedrun_mode=(self.training_mode == "speedrun"),
+            ),
             "visit_counts": vc,
             "global_best_dist": float(self.global_best_dist),
+            "best_split_frames": {str(k): int(v) for k, v in self.best_split_frames.items()},
         }
 
     def load_resume_state(self, state: dict[str, Any] | None, rescore_bfs: bool = False) -> int:
@@ -938,6 +1106,8 @@ class GodotVecEnv:
             self.archive.load_state(state["archive"])
         if state.get("visit_counts"):
             self.visit_counts = {tuple(int(v) for v in k): int(c) for k, c in state["visit_counts"].items()}  # type: ignore[misc]
+        if state.get("best_split_frames"):
+            self.best_split_frames = {int(k): int(v) for k, v in state["best_split_frames"].items()}
         if rescore_bfs:
             n_rescored = self.archive.rescore(self.level_map)
             self.global_best_dist = min(

@@ -347,7 +347,13 @@ async function refreshAll() {
       const ram = (active && telem.job_rss_gb > 0.05) ? telem.job_rss_gb : (last.rss_gb || 0);
       document.getElementById('kRam').textContent = `${Number(ram).toFixed(2)} GB`;
       document.getElementById('kRo').textContent = status.alttco_readonly_ok ? `ALTTCO/ RO OK (${status.alttco_file_count})` : 'RO CHECK WARN';
-      document.getElementById('mTimingLine').textContent = `Live: ${Math.round(last.fps || 0).toLocaleString()} FPS · ${bStr} · Host CPU ${Math.round(telem.host_cpu_pct || last.host_cpu_pct || 0)}%`;
+      const modeTag = (last.training_mode || 'standard').toUpperCase();
+      const sp = last.splits_sec || {};
+      const spTxt = ['25', '50', '75', '100']
+        .filter(k => sp[k] !== null && sp[k] !== undefined)
+        .map(k => `${k}%:${sp[k]}s`)
+        .join(' · ');
+      document.getElementById('mTimingLine').textContent = `[${modeTag}] ${Math.round(last.fps || 0).toLocaleString()} FPS · ${bStr} · Host ${Math.round(telem.host_cpu_pct || last.host_cpu_pct || 0)}%` + (spTxt ? ` · Splits ${spTxt}` : '');
 
       document.getElementById('cProgVal').textContent = `${pb.toFixed(1)}% / ${front.toFixed(1)}%`;
       document.getElementById('cFpsVal').textContent = Math.round(last.fps || 0).toLocaleString();

@@ -99,10 +99,10 @@ def test_v6_dashboard_and_lan_readonly_monitor():
     """Verify Dashboard v6 UI, /monitor read-only page, and strict 403 LAN read-only guard."""
     local_client = TestClient(app)
     health = local_client.get("/api/health").json()
-    assert health["version"] == "6.0.0"
+    assert health["version"] == "7.0.0"
 
     dash_html = local_client.get("/").text
-    assert "ALTTCO TAS Control Center v6" in dash_html
+    assert "ALTTCO TAS Control Center v7" in dash_html
     assert 'value="16"' in dash_html and 'value="24"' in dash_html
 
     mon_html = local_client.get("/monitor").text

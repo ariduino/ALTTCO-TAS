@@ -80,6 +80,12 @@ def cmd_train(
     frontier_prob: float = typer.Option(0.50, help="Go-Explore frontier reset probability"),
     max_ram_gb: float = typer.Option(DEFAULT_MAX_RAM_GB, help="Soft RAM ceiling in GB"),
     resume: Optional[str] = typer.Option(None, help="Resume checkpoint path or 'latest'"),
+    mode: str = typer.Option("standard", "--mode", help="Training mode: standard|speedrun"),
+    speedrun_fresh_archive: bool = typer.Option(
+        True,
+        "--speedrun-fresh-archive/--speedrun-keep-archive",
+        help="In speedrun mode, rebuild archive cleanly from Frame-0 climbs",
+    ),
     no_caffeinate: bool = typer.Option(False, help="Disable caffeinate -i sleep guard"),
     seed: int = typer.Option(42, help="RNG seed"),
 ) -> None:
@@ -104,6 +110,8 @@ def cmd_train(
         resume=resume,
         no_caffeinate=no_caffeinate,
         seed=seed,
+        training_mode=mode,
+        speedrun_fresh_archive=speedrun_fresh_archive,
     )
     console.print("[bold green]Training complete:[/]", summary)
 
@@ -167,6 +175,7 @@ def cmd_render_single(
     label: str = typer.Option("", help="HUD label override"),
     extra_frames: int = typer.Option(60, help="Frames to hold after completion"),
     max_frames: int = typer.Option(0, help="Optional cap on rendered frames (0 = full)"),
+    speed: float = typer.Option(1.0, "--speed", help="Playback speed multiplier (0.25 to 8.0)"),
 ) -> None:
     """Render a single replay to 1080p60 MP4 with synced audio."""
     info = render_single(
@@ -176,6 +185,7 @@ def cmd_render_single(
         label=label,
         extra_frames=extra_frames,
         max_frames=max_frames,
+        playback_speed=speed,
     )
     console.print("[bold green]Rendered single MP4:[/]", info)
 
@@ -187,6 +197,7 @@ def cmd_render_montage(
     hud: bool = typer.Option(True, "--hud/--no-hud", help="Toggle AI/TAS HUD overlay"),
     max_frames_per_clip: int = typer.Option(0, help="Optional cap per clip"),
     auto_progression: bool = typer.Option(False, help="Auto-select chronological PB progression from runs/index.json"),
+    speed: float = typer.Option(1.0, "--speed", help="Playback speed multiplier (0.25 to 8.0)"),
 ) -> None:
     """Render a Progression Montage concatenating multiple replays to 1080p60 MP4."""
     from .config import RUNS_DIR, RUNS_INDEX_PATH
@@ -217,6 +228,7 @@ def cmd_render_montage(
         output_mp4=output,
         hud=hud,
         max_frames_per_clip=max_frames_per_clip,
+        playback_speed=speed,
     )
     console.print("[bold green]Rendered montage MP4:[/]", info)
 
@@ -228,6 +240,7 @@ def cmd_render_ghosts(
     output: Path = typer.Option(RENDERS_DIR / "ghost_race.mp4", "-o", "--output", help="Output MP4 path"),
     hud: bool = typer.Option(True, "--hud/--no-hud", help="Toggle AI/TAS HUD overlay"),
     max_frames: int = typer.Option(0, help="Optional cap on rendered frames"),
+    speed: float = typer.Option(1.0, "--speed", help="Playback speed multiplier (0.25 to 8.0)"),
 ) -> None:
     """Render a Ghost-Swarm / Race 1080p60 MP4 with synced audio."""
     info = render_ghosts(
@@ -236,6 +249,7 @@ def cmd_render_ghosts(
         output_mp4=output,
         hud=hud,
         max_frames=max_frames,
+        playback_speed=speed,
     )
     console.print("[bold green]Rendered ghost race MP4:[/]", info)
 

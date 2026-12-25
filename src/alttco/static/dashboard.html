@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ALTTCO TAS Control Center v6</title>
+<title>ALTTCO TAS Control Center v7</title>
 <style>
   :root {
     --bg: #080c18;
@@ -607,7 +607,7 @@
 
 <!-- Persistent Top Telemetry & Active Job Bar -->
 <header class="topbar">
-  <div class="brand">ALTTCO <span>TAS</span> Control Center <small>v6</small></div>
+  <div class="brand">ALTTCO <span>TAS</span> Control Center <small>v7</small></div>
   <div class="telem-group">
     <div class="pill pill-job" id="jobPill">IDLE</div>
     <div class="top-goal" id="topGoalWrap">
@@ -748,6 +748,16 @@
       <div class="card">
         <h2>Stage 1 Training (PPO + RND + Go-Explore)</h2>
         <div class="form-grid">
+          <div class="form-row">
+            <label>Training Mode</label>
+            <select id="trMode">
+              <option value="standard">Standard (Explore → Auto-Speedrun)</option>
+              <option value="speedrun">Speedrun (Dedicated 0→100% Route Optimization)</option>
+            </select>
+          </div>
+          <div class="form-row" style="justify-content:flex-end;">
+            <label class="check-row" title="In Speedrun Mode, start a fresh Frame-0 split archive so fast runs replace legacy exploration stalls (keeps model weights & PB target)"><input id="trSrFresh" type="checkbox" checked /> Speedrun: Fresh Frame-0 Splits</label>
+          </div>
           <div class="form-row">
             <label>Core Preset</label>
             <select id="trPreset">
@@ -991,7 +1001,23 @@
           </div>
         </div>
 
-        <label class="check-row"><input id="rnHud" type="checkbox" checked /> Show AI/TAS HUD Overlay</label>
+        <div class="form-grid" style="margin-top:8px;align-items:center;">
+          <div class="form-row">
+            <label>Export Playback Speed</label>
+            <select id="rnSpeed">
+              <option value="0.25">0.25× (Ultra Slow-Mo)</option>
+              <option value="0.5">0.5× (Slow-Mo)</option>
+              <option value="1" selected>1× (Real-Time)</option>
+              <option value="1.5">1.5× (Fast)</option>
+              <option value="2">2× (2× Speed)</option>
+              <option value="3">3× (3× Speed)</option>
+              <option value="4">4× (4× Speed)</option>
+            </select>
+          </div>
+          <div class="form-row" style="justify-content:flex-end;">
+            <label class="check-row"><input id="rnHud" type="checkbox" checked /> Show AI/TAS HUD Overlay</label>
+          </div>
+        </div>
         <div class="btn-row">
           <button class="btn btn-good" id="btnRenderStart">Start 1080p60 Render</button>
           <button class="btn btn-danger" id="btnRenderKill" disabled>Stop Render</button>
@@ -1609,13 +1635,19 @@ async function refreshCharts() {
   if (pts.length) {
     const last = pts[pts.length - 1];
     const peak = last.frontier_peak_prog ?? last.iter_best_prog ?? last.best_progress ?? 0;
+    const modeTag = (last.training_mode || 'standard').toUpperCase();
+    const sp = last.splits_sec || {};
+    const splitSummary = ['25', '50', '75', '100']
+      .filter(k => sp[k] !== null && sp[k] !== undefined)
+      .map(k => `${k}%:${sp[k]}s`)
+      .join(' · ');
     document.getElementById('trainStats').innerHTML = `
-      <div class="stat-box"><div class="v">${Number(last.iteration || 0).toLocaleString()}</div><div class="k">Iteration</div></div>
+      <div class="stat-box"><div class="v">${Number(last.iteration || 0).toLocaleString()}</div><div class="k">Iteration (${modeTag})</div></div>
       <div class="stat-box"><div class="v">${fmtNum(last.global_step || 0, 0)}</div><div class="k">Global Steps</div></div>
       <div class="stat-box"><div class="v">${Number(last.best_progress || 0).toFixed(2)}%</div><div class="k">Verified Frame-0 PB</div></div>
       <div class="stat-box"><div class="v warn">${Number(peak).toFixed(2)}%</div><div class="k">Frontier Peak</div></div>
       <div class="stat-box"><div class="v purple">${Number(last.archive_cells || 0).toLocaleString()}</div><div class="k">Archive Cells</div></div>
-      <div class="stat-box"><div class="v good">${Math.round(last.fps || 0).toLocaleString()}</div><div class="k">Physics FPS</div></div>
+      <div class="stat-box"><div class="v good">${Math.round(last.fps || 0).toLocaleString()}</div><div class="k">${splitSummary || 'Physics FPS'}</div></div>
     `;
     document.getElementById('trainIterRows').innerHTML = pts.slice(-25).reverse().map(p => {
       const fp = p.frontier_peak_prog ?? p.iter_best_prog ?? p.best_progress ?? 0;
@@ -1860,6 +1892,8 @@ document.getElementById('btnTrainStart').onclick = async () => {
       agents_per_worker: optNum('trApw'),
       device: document.getElementById('trDevice').value,
       resume: document.getElementById('trResume').value || null,
+      training_mode: document.getElementById('trMode').value || 'standard',
+      speedrun_fresh_archive: document.getElementById('trSrFresh').checked,
       max_runtime_min: optNum('trMaxMin'),
       max_iterations: optNum('trMaxIters'),
       total_steps: optNum('trMaxSteps'),
@@ -1928,6 +1962,7 @@ document.getElementById('btnGhostClear').onclick = () => {
 document.getElementById('btnRenderStart').onclick = async () => {
   try {
     const hud = document.getElementById('rnHud').checked;
+    const playback_speed = Number(document.getElementById('rnSpeed').value || 1);
     let job;
     if (renderMode === 'single') {
       job = await api('/api/render/single', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
@@ -1936,6 +1971,7 @@ document.getElementById('btnRenderStart').onclick = async () => {
         hud,
         extra_frames: Number(document.getElementById('rnSingleExtra').value || 60),
         max_frames: Number(document.getElementById('rnSingleMax').value || 0),
+        playback_speed,
       })});
     } else if (renderMode === 'montage') {
       const ids = [...document.querySelectorAll('#rnMontPick input:checked')].map(c => c.value);
@@ -1945,6 +1981,7 @@ document.getElementById('btnRenderStart').onclick = async () => {
         output_name: document.getElementById('rnMontName').value.trim() || null,
         hud,
         max_frames_per_clip: Number(document.getElementById('rnMontMax').value || 0),
+        playback_speed,
       })});
     } else {
       const gids = [...document.querySelectorAll('#rnGhostPick input:checked')].map(c => c.value);
@@ -1954,6 +1991,7 @@ document.getElementById('btnRenderStart').onclick = async () => {
         output_name: document.getElementById('rnGhostName').value.trim() || null,
         hud,
         max_frames: Number(document.getElementById('rnGhostMax').value || 0),
+        playback_speed,
       })});
     }
     toast(`Render started (${job.job_id})`);
