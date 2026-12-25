@@ -52,7 +52,7 @@ def _compact_state(st: dict[str, Any]) -> dict[str, Any]:
 
 @dataclass
 class ArchiveCell:
-    key: tuple[int, int, int, int]
+    key: tuple[int, int, int, int, int]
     blob: bytes
     action_prefix: bytes
     best_dist_px: float
@@ -73,7 +73,7 @@ class GoExploreArchive:
 
     def __init__(self, max_cells: int = 8192, seed: int = 0) -> None:
         self.max_cells = max_cells
-        self.cells: dict[tuple[int, int, int, int], ArchiveCell] = {}
+        self.cells: dict[tuple[int, int, int, int, int], ArchiveCell] = {}
         self.rng = random.Random(seed)
 
     @property
@@ -83,12 +83,15 @@ class GoExploreArchive:
         return max(float(c.progress_pct) for c in self.cells.values())
 
     @staticmethod
-    def cell_key(st: dict[str, Any]) -> tuple[int, int, int, int]:
+    def cell_key(st: dict[str, Any]) -> tuple[int, int, int, int, int]:
         gx = int(math.floor(st["x"] / 16.0))
         gy = int(math.floor(st["y"] / 16.0))
         fr = 1 if st["is_frozen"] else 0
-        spd_b = min(3, int(math.hypot(st["vx"], st["vy"]) / 150.0))
-        return (gx, gy, fr, spd_b)
+        vx = float(st.get("vx", 0.0))
+        vy = float(st.get("vy", 0.0))
+        spd_b = min(3, int(math.hypot(vx, vy) / 150.0))
+        vx_dir = -1 if vx < -15.0 else (1 if vx > 15.0 else 0)
+        return (gx, gy, fr, spd_b, vx_dir)
 
     def maybe_add(
         self,
@@ -253,6 +256,29 @@ class GoExploreArchive:
                         pruned += 1
         return pruned
 
+    def wavefront_fast_lead(
+        self, band: int | None, margin_sec: float = 18.0
+    ) -> tuple[float, float]:
+        """Return (progress_pct, prefix_sec) of the furthest cell inside the band's fast cohort."""
+        if band is None:
+            return 0.0, 0.0
+        band_cells = [
+            c for c in self.cells.values()
+            if max(0, min(9, int(c.progress_pct // 10.0))) == band
+        ]
+        if not band_cells:
+            return 0.0, 0.0
+        gnd = [c for c in band_cells if c.state.get("on_floor")]
+        cand_pool = gnd if gnd else band_cells
+        band_min_sec = min(len(c.action_prefix) / float(PHYSICS_HZ) for c in cand_pool)
+        cohort = [
+            c for c in cand_pool
+            if (len(c.action_prefix) / float(PHYSICS_HZ)) <= band_min_sec + margin_sec
+        ]
+        active = cohort if cohort else cand_pool
+        lead = max(active, key=lambda c: (c.progress_pct, -len(c.action_prefix)))
+        return round(float(lead.progress_pct), 2), round(len(lead.action_prefix) / float(PHYSICS_HZ), 2)
+
     def sample(
         self,
         best_completion_frames: int | None = None,
@@ -260,12 +286,14 @@ class GoExploreArchive:
         band_weights: list[float] | None = None,
         wavefront_band: int | None = None,
         runner_up_band: int | None = None,
+        wavefront_stagnant_iters: int = 0,
+        fast_cohort_margin_sec: float = 18.0,
     ) -> ArchiveCell | None:
         if not self.cells:
             return None
         items = list(self.cells.values())
 
-        # Dedicated Speedrun Mode (v8 Wavefront Relay):
+        # Dedicated Speedrun Mode (v9 Fast-Cohort Wavefront Relay + Approach-Backoff):
         # 55% concentrated on active wavefront gap band, 25% runner-up, 20% broad 10-band pace sampling
         if speedrun_mode:
             if best_completion_frames is not None:
@@ -299,23 +327,50 @@ class GoExploreArchive:
             gnd = [c for c in band_items if c.state.get("on_floor")]
             cand_pool = gnd if gnd else band_items
 
-            # Rank by pace (progress / sec) so high-progress fast cells beat slow band-bottom cells,
-            # AND always include the leading-edge cells advancing into the next band!
+            # Filter to the Fast Cohort so slow legacy cells never steal by_lead slots!
+            band_min_sec = min(len(c.action_prefix) / float(PHYSICS_HZ) for c in cand_pool)
+            fast_cohort = [
+                c for c in cand_pool
+                if (len(c.action_prefix) / float(PHYSICS_HZ)) <= band_min_sec + fast_cohort_margin_sec
+            ]
+            active_pool = fast_cohort if fast_cohort else cand_pool
+
             def _pace(c: ArchiveCell) -> float:
                 return c.progress_pct / max(0.5, len(c.action_prefix) / float(PHYSICS_HZ))
 
-            by_pace = sorted(cand_pool, key=lambda c: (_pace(c), c.progress_pct), reverse=True)[:8]
-            seen_k = {c.key for c in by_pace}
-            by_lead = [
-                c
-                for c in sorted(cand_pool, key=lambda c: (c.progress_pct, _pace(c)), reverse=True)
-                if c.key not in seen_k
-            ][:4]
-            top_k = by_pace + by_lead
-            weights = [
-                max(0.05, (1.4 if not c.state.get("is_frozen") else 0.75) / math.sqrt(c.visits))
-                for c in top_k
-            ]
+            top_k: list[ArchiveCell] = []
+            if (
+                wavefront_stagnant_iters >= 400
+                and chosen_band == wavefront_band
+                and len(active_pool) >= 2
+                and self.rng.random() < 0.25
+            ):
+                lead_prog = max(c.progress_pct for c in active_pool)
+                backoff = [
+                    c for c in active_pool
+                    if (lead_prog - 4.0) <= c.progress_pct <= (lead_prog - 1.0)
+                ]
+                if backoff:
+                    top_k = sorted(backoff, key=lambda c: (c.progress_pct, -c.visits), reverse=True)[:12]
+
+            if not top_k:
+                # Rank strictly within active_pool (fast cohort)
+                by_pace = sorted(active_pool, key=lambda c: (_pace(c), c.progress_pct), reverse=True)[:8]
+                seen_k = {c.key for c in by_pace}
+                by_lead = [
+                    c
+                    for c in sorted(active_pool, key=lambda c: (c.progress_pct, _pace(c)), reverse=True)
+                    if c.key not in seen_k
+                ][:4]
+                top_k = by_pace + by_lead
+
+            weights = []
+            for c in top_k:
+                base = 1.4 if not c.state.get("is_frozen") else 0.75
+                if wavefront_stagnant_iters >= 400 and c.visits > 500:
+                    weights.append(max(0.002, base / float(c.visits)))
+                else:
+                    weights.append(max(0.05, base / math.sqrt(float(c.visits))))
             chosen = self.rng.choices(top_k, weights=weights, k=1)[0]
             chosen.visits += 1
             return chosen
@@ -445,7 +500,7 @@ class GoExploreArchive:
                 bands.setdefault(b, []).append(c)
             per_band = max(1, max_save // 10)
             chosen: list[ArchiveCell] = []
-            seen: set[tuple[int, int, int, int]] = set()
+            seen: set[tuple[int, int, int, int, int]] = set()
             for b in range(10):
                 b_items = bands.get(b, [])
                 if not b_items:
@@ -508,21 +563,41 @@ class GoExploreArchive:
         ]
 
     def load_state(self, items: list[dict[str, Any]]) -> None:
-        """Restore archive cells saved inside a checkpoint (supports bytes or legacy list[int])."""
+        """Restore archive cells saved inside a checkpoint (supports bytes or legacy 4-tuple keys)."""
         self.cells.clear()
         for d in items[: self.max_cells]:
-            key = tuple(int(v) for v in d["key"])
-            self.cells[key] = ArchiveCell(
-                key=key,  # type: ignore[arg-type]
+            raw_key = tuple(int(v) for v in d["key"])
+            st = dict(d.get("state") or {})
+            if len(raw_key) == 4:
+                if "x" in st and "y" in st:
+                    key = self.cell_key(st)
+                else:
+                    key = (raw_key[0], raw_key[1], raw_key[2], raw_key[3], 0)
+            elif len(raw_key) >= 5:
+                key = (raw_key[0], raw_key[1], raw_key[2], raw_key[3], raw_key[4])
+            else:
+                key = self.cell_key(st) if ("x" in st and "y" in st) else (0, 0, 0, 0, 0)
+            cand = ArchiveCell(
+                key=key,
                 blob=bytes(d["blob"]),
                 action_prefix=bytes(d["action_prefix"]),
                 best_dist_px=float(d["best_dist_px"]),
                 progress_pct=float(d["progress_pct"]),
                 visits=max(1, int(d.get("visits", 1))),
                 score=float(d.get("score", 1.0)),
-                state=dict(d.get("state") or {}),
+                state=st,
                 verified_frame0=bool(d.get("verified_frame0", False)),
             )
+            existing = self.cells.get(key)
+            if existing is None:
+                self.cells[key] = cand
+            else:
+                ex_floor = bool(existing.state.get("on_floor", False))
+                c_floor = bool(cand.state.get("on_floor", False))
+                if (c_floor and not ex_floor) or (
+                    c_floor == ex_floor and len(cand.action_prefix) < len(existing.action_prefix)
+                ):
+                    self.cells[key] = cand
 
 
 class GodotVecEnv:
@@ -553,6 +628,9 @@ class GodotVecEnv:
         self.best_split_frames: dict[int, int] = {}
         self.last_wavefront_band: int | None = None
         self.last_wavefront_gap_sec: float = 0.0
+        self.last_wavefront_fast_lead_pct: float = 0.0
+        self.last_wavefront_fast_lead_sec: float = 0.0
+        self.wavefront_stagnant_iters: int = 0
         self.last_godot_ipc_s: float = 0.0
         self.frontier_prob = frontier_prob
         self.action_repeat = 1 if self.training_mode == "speedrun" else max(1, int(action_repeat))
@@ -560,7 +638,7 @@ class GodotVecEnv:
         self.rng = random.Random(seed)
 
         self.archive = GoExploreArchive(max_cells=8192, seed=seed)
-        self.visit_counts: dict[tuple[int, int, int, int], int] = {}
+        self.visit_counts: dict[tuple[int, int, int, int, int], int] = {}
 
         # Launch workers in parallel for fast startup
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=self.num_workers)
@@ -622,6 +700,9 @@ class GodotVecEnv:
         wf_band, wf_gap, _ru = self.archive.find_wavefront_band(self.best_completion_frames)
         self.last_wavefront_band = wf_band
         self.last_wavefront_gap_sec = round(wf_gap, 2)
+        lead_pct, lead_sec = self.archive.wavefront_fast_lead(wf_band)
+        self.last_wavefront_fast_lead_pct = lead_pct
+        self.last_wavefront_fast_lead_sec = lead_sec
         return wf_band, float(wf_gap)
 
     def set_speedrun_target(self, best_completion_frames: int | None) -> int:
@@ -1121,6 +1202,7 @@ class GodotVecEnv:
                             band_weights=b_weights,
                             wavefront_band=wf_band,
                             runner_up_band=ru_band,
+                            wavefront_stagnant_iters=self.wavefront_stagnant_iters,
                         )
                         if cell is not None:
                             restores_w.append((aid, env_i, cell))
@@ -1223,7 +1305,17 @@ class GodotVecEnv:
         if state.get("archive"):
             self.archive.load_state(state["archive"])
         if state.get("visit_counts"):
-            self.visit_counts = {tuple(int(v) for v in k): int(c) for k, c in state["visit_counts"].items()}  # type: ignore[misc]
+            vc_norm: dict[tuple[int, int, int, int, int], int] = {}
+            for k, c in state["visit_counts"].items():
+                tk = tuple(int(v) for v in k)
+                if len(tk) == 4:
+                    key5 = (tk[0], tk[1], tk[2], tk[3], 0)
+                elif len(tk) >= 5:
+                    key5 = (tk[0], tk[1], tk[2], tk[3], tk[4])
+                else:
+                    continue
+                vc_norm[key5] = vc_norm.get(key5, 0) + int(c)
+            self.visit_counts = vc_norm
         if state.get("best_split_frames"):
             self.best_split_frames = {int(k): int(v) for k, v in state["best_split_frames"].items()}
         if rescore_bfs:

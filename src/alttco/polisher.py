@@ -71,17 +71,14 @@ def detect_stall_loops(
                         and abs(y1 - y2) <= pos_tol
                         and abs(ft1 - ft2) <= 2.0
                     ):
-                        best_f1 = f1
+                        if best_f1 is None or f1 < best_f1:
+                            best_f1 = f1
                         break
-                if best_f1 is not None:
-                    break
-            if best_f1 is not None:
-                break
         if best_f1 is not None:
             raw_loops.append((best_f1, f2))
         bkey = (bx, by, fl2, fr2)
         blist = buckets.setdefault(bkey, [])
-        if len(blist) < 4:
+        if len(blist) < 12 and (not blist or (f2 - blist[-1]) >= 16):
             blist.append(f2)
 
     if not raw_loops:
@@ -102,6 +99,42 @@ def detect_stall_loops(
     return deduped
 
 
+def build_big_loop_sweep_candidates(
+    base_actions: list[int],
+    loop_candidates: list[tuple[int, int]],
+    min_loop_frames: int = 90,
+    top_loops: int = 6,
+    max_candidates: int = 48,
+) -> list[list[int]]:
+    """Build deterministic Gen-0 sweep candidates excising the longest detected stall loops."""
+    n = len(base_actions)
+    if n < 20 or not loop_candidates:
+        return []
+    big_loops = [
+        (f1, f2) for f1, f2 in sorted(loop_candidates, key=lambda p: -(p[1] - p[0]))
+        if (f2 - f1) >= min_loop_frames
+    ][:top_loops]
+    if not big_loops:
+        return []
+    offsets = [(0, 0), (-3, 0), (3, 0), (0, -3), (0, 3), (-3, -3), (3, 3), (-3, 3), (3, -3)]
+    out: list[list[int]] = []
+    seen: set[tuple[int, int]] = set()
+    for f1, f2 in big_loops:
+        for d1, d2 in offsets:
+            lo = max(0, min(n - 1, f1 + d1))
+            hi = max(0, min(n, f2 + d2))
+            if hi <= lo + 10 or (n - (hi - lo)) < 10:
+                continue
+            if (lo, hi) in seen:
+                continue
+            seen.add((lo, hi))
+            cand = base_actions[:lo] + base_actions[hi:]
+            out.append(cand)
+            if len(out) >= max_candidates:
+                return out
+    return out
+
+
 def _mutate_actions(
     base: list[int],
     rng: random.Random,
@@ -118,10 +151,10 @@ def _mutate_actions(
         op = rng.choice(["trim", "shift_edge", "window_reroll", "socd_micro", "dup_frame"])
 
     if op == "stall_excision" and loop_candidates:
-        weights = [max(1.0, float(f2 - f1)) for f1, f2 in loop_candidates]
+        weights = [max(1.0, float(f2 - f1)) ** 2 for f1, f2 in loop_candidates]
         f1, f2 = rng.choices(loop_candidates, weights=weights, k=1)[0]
-        d1 = rng.randint(-6, 6)
-        d2 = rng.randint(-6, 6)
+        d1 = rng.randint(-8, 8)
+        d2 = rng.randint(-8, 8)
         lo = max(0, min(n - 1, f1 + d1))
         hi = max(0, min(n, f2 + d2))
         if hi > lo + 10 and (n - (hi - lo)) >= 10:
@@ -453,6 +486,100 @@ def polish_replay(
             console.print(
                 f"  [dim]Seed baseline:[/] {seed_summary} | detected {len(loop_candidates)} stall loop(s)"
             )
+
+            # Deterministic Gen-0 big-loop sweep (up to 2 passes) before random evolution
+            for sweep_pass in range(2):
+                if stop_requested:
+                    break
+                sweep_cands = build_big_loop_sweep_candidates(best_actions, loop_candidates)
+                if not sweep_cands:
+                    break
+                sweep_best_act: list[int] | None = None
+                sweep_best_met: dict[str, Any] = best_metrics
+                batch_size_sw = n_workers * apw
+                abort_cap_sw = (
+                    int(best_metrics["completion_frames"])
+                    if best_metrics.get("completed") and best_metrics.get("completion_frames") is not None
+                    else None
+                )
+                for start in range(0, len(sweep_cands), batch_size_sw):
+                    sub = sweep_cands[start : start + batch_size_sw]
+                    futs_sw = []
+                    active_chunks_sw: list[list[int]] = []
+                    for wid in range(n_workers):
+                        chunk = sub[wid * apw : (wid + 1) * apw]
+                        if not chunk:
+                            break
+                        padded_chunk = chunk + [chunk[-1]] * (apw - len(chunk))
+                        futs_sw.append(
+                            (
+                                wid,
+                                len(chunk),
+                                pool.submit(
+                                    _eval_batch_on_worker,
+                                    workers[wid],
+                                    padded_chunk,
+                                    level_map,
+                                    abort_cap_sw,
+                                    seed_prog_curve,
+                                ),
+                            )
+                        )
+                        active_chunks_sw.extend(chunk)
+                    offset = 0
+                    for _wid, real_len, fut in futs_sw:
+                        res_list = fut.result()
+                        for j in range(real_len):
+                            met = res_list[j]
+                            if _is_better(met, sweep_best_met):
+                                sweep_best_met = met
+                                sweep_best_act = active_chunks_sw[offset + j]
+                        offset += real_len
+
+                sweep_improved = False
+                if sweep_best_act is not None:
+                    cur_res = curator.evaluate_and_curate(
+                        sweep_best_act,
+                        iteration=0,
+                        source="polish",
+                        extra_tags=["polished", "big_loop_sweep"],
+                        label=f"Big-Loop Sweep Pass {sweep_pass + 1}",
+                        force_save=True,
+                    )
+                    if cur_res is not None:
+                        ent = cur_res["entry"]
+                        verified_met = {
+                            "completed": ent["completed"],
+                            "completion_frames": ent["completion_frames"],
+                            "max_progress_pct": ent["max_progress_pct"],
+                            "peak_progress_frame": sweep_best_met["peak_progress_frame"],
+                        }
+                        if _is_better(verified_met, best_metrics):
+                            best_actions = (
+                                sweep_best_act[: ent["completion_frames"]]
+                                if ent["completed"] and ent["completion_frames"] is not None
+                                else sweep_best_act
+                            )
+                            best_metrics = verified_met
+                            improvements += 1
+                            sweep_improved = True
+                            saved_runs.append(ent)
+                            msg = (
+                                f"DONE {ent['completion_frames']}f ({ent['frame0_seconds']:.3f}s)"
+                                if ent["completed"]
+                                else f"prog={ent['max_progress_pct']:.2f}% @f{verified_met['peak_progress_frame']}"
+                            )
+                            console.print(f"  [bold green]sweep {sweep_pass + 1} NEW PB:[/] {msg} -> {ent['run_id']}")
+                if sweep_improved:
+                    padded_pb = [best_actions] + [best_actions] * (apw - 1)
+                    pb_eval = _eval_batch_on_worker(
+                        workers[0], padded_pb, level_map, record_curve=True, record_state_trace=True
+                    )[0]
+                    seed_prog_curve = pb_eval.pop("prog_curve", seed_prog_curve)
+                    pb_trace = pb_eval.pop("state_trace", None) or []
+                    loop_candidates = detect_stall_loops(pb_trace)
+                else:
+                    break
 
             while stop_reason is None and not stop_requested:
                 # Live mid-polish core rescale check at generation boundary

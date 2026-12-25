@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ALTTCO TAS Control Center v8</title>
+<title>ALTTCO TAS Control Center v9</title>
 <style>
   :root {
     --bg: #080c18;
@@ -607,7 +607,7 @@
 
 <!-- Persistent Top Telemetry & Active Job Bar -->
 <header class="topbar">
-  <div class="brand">ALTTCO <span>TAS</span> Control Center <small>v8</small></div>
+  <div class="brand">ALTTCO <span>TAS</span> Control Center <small>v9</small></div>
   <div class="telem-group">
     <div class="pill pill-job" id="jobPill">IDLE</div>
     <div class="top-goal" id="topGoalWrap">
@@ -718,9 +718,11 @@
         <div class="map-legend">
           <span><i class="dot-swatch" style="background:#facc15;"></i>Spawn</span>
           <span><i class="dot-swatch" style="background:#34d399;"></i>Goal</span>
-          <span><i class="dot-swatch" style="background:#38bdf8;"></i>Archive</span>
-          <span><i class="dot-swatch" style="background:#fbbf24;"></i>Frontier Peak</span>
+          <span><i class="dot-swatch" style="background:#818cf8;"></i>0–25%</span>
+          <span><i class="dot-swatch" style="background:#38bdf8;"></i>25–55%</span>
+          <span><i class="dot-swatch" style="background:#fbbf24;"></i>55%+</span>
           <span><i class="dot-swatch" style="background:#f472b6;"></i>Selected Run</span>
+          <span style="opacity:0.7;">(bright=floor, dim=air)</span>
         </div>
       </div>
 
@@ -1005,13 +1007,13 @@
           <div class="form-row">
             <label>Export Playback Speed</label>
             <select id="rnSpeed">
-              <option value="0.25">0.25× (Ultra Slow-Mo)</option>
-              <option value="0.5">0.5× (Slow-Mo)</option>
-              <option value="1" selected>1× (Real-Time)</option>
-              <option value="1.5">1.5× (Fast)</option>
-              <option value="2">2× (2× Speed)</option>
-              <option value="3">3× (3× Speed)</option>
-              <option value="4">4× (4× Speed)</option>
+              <option value="0.25">0.25×</option>
+              <option value="0.5">0.5×</option>
+              <option value="1" selected>1×</option>
+              <option value="1.5">1.5×</option>
+              <option value="2">2×</option>
+              <option value="3">3×</option>
+              <option value="4">4×</option>
             </select>
           </div>
           <div class="form-row" style="justify-content:flex-end;">
@@ -1097,6 +1099,7 @@ let lastGoalProgress = null;
 let renderMode = 'single';
 let chartWindow = 'session';
 let lastMetricsPts = [];
+let bestCompletionFrames = null;
 let logJobId = null;
 let logCursor = 0;
 
@@ -1360,6 +1363,11 @@ async function refreshStatus() {
     document.getElementById('trPreset').value = st.config.preset;
     document.getElementById('plPreset').value = st.config.preset;
     presetSyncedOnce = true;
+  }
+  if (st.best_completion_frames) {
+    bestCompletionFrames = bestCompletionFrames
+      ? Math.min(bestCompletionFrames, Number(st.best_completion_frames))
+      : Number(st.best_completion_frames);
   }
   const pbTxt = st.best_completion_frames ? `${(st.best_completion_frames/60).toFixed(2)}s` : '—';
   const peakShow = Math.max(Number(st.frontier_peak_prog || 0), Number(archiveData.peak_prog || 0));
@@ -1634,6 +1642,11 @@ async function refreshCharts() {
 
   if (pts.length) {
     const last = pts[pts.length - 1];
+    if (last.best_completion_frames) {
+      bestCompletionFrames = bestCompletionFrames
+        ? Math.min(bestCompletionFrames, Number(last.best_completion_frames))
+        : Number(last.best_completion_frames);
+    }
     const peak = last.frontier_peak_prog ?? last.iter_best_prog ?? last.best_progress ?? 0;
     const modeTag = (last.training_mode || 'standard').toUpperCase();
     const sp = last.splits_sec || {};
@@ -1641,8 +1654,11 @@ async function refreshCharts() {
       .filter(k => sp[k] !== null && sp[k] !== undefined)
       .map(k => `${k}%:${sp[k]}s`)
       .join(' · ');
+    const leadPct = Number(last.wavefront_fast_lead_pct || 0);
+    const leadSec = Number(last.wavefront_fast_lead_sec || 0);
+    const wfLeadTxt = leadPct > 0 ? ` · lead ${leadPct.toFixed(1)}% @${leadSec.toFixed(1)}s` : '';
     const wfTxt = (last.wavefront_band !== null && last.wavefront_band !== undefined && Number(last.wavefront_gap_sec || 0) > 0)
-      ? `WF ${last.wavefront_band * 10}→${(last.wavefront_band + 1) * 10}% (+${Number(last.wavefront_gap_sec).toFixed(1)}s)`
+      ? `WF ${last.wavefront_band * 10}→${(last.wavefront_band + 1) * 10}% (+${Number(last.wavefront_gap_sec).toFixed(1)}s${wfLeadTxt})`
       : '';
     const fpsSub = [wfTxt, splitSummary].filter(Boolean).join(' | ') || 'Physics FPS';
     document.getElementById('trainStats').innerHTML = `
@@ -1724,34 +1740,59 @@ function drawLevel(traj, anomalies) {
       ctx.arc(sx(ax), sy(ay), onFloor ? 2.1 : 1.5, 0, Math.PI * 2);
       ctx.fill();
     }
-    if (archiveData.peak_point) {
-      const [px, py, pprog] = archiveData.peak_point;
-      const gx = sx(px), gy = sy(py);
-      ctx.strokeStyle = 'rgba(251,191,36,0.95)';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath(); ctx.arc(gx, gy, 7, 0, Math.PI * 2); ctx.stroke();
-      ctx.fillStyle = '#fbbf24';
-      ctx.beginPath(); ctx.arc(gx, gy, 3.5, 0, Math.PI * 2); ctx.fill();
-      ctx.font = 'bold 10px -apple-system, sans-serif';
-      const lbl = `Peak ${Number(pprog).toFixed(1)}%`;
-      const tw = ctx.measureText(lbl).width + 8;
-      const lx = Math.min(W - tw - 4, gx + 10);
-      const ly = Math.max(14, gy - 6);
-      ctx.fillStyle = 'rgba(8,12,24,0.88)';
-      ctx.fillRect(lx - 3, ly - 10, tw, 14);
-      ctx.strokeStyle = 'rgba(251,191,36,0.7)';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(lx - 3, ly - 10, tw, 14);
-      ctx.fillStyle = '#fbbf24';
-      ctx.fillText(lbl, lx + 1, ly);
-    }
   }
 
-  // Spawn & Goal
+  // Spawn & Goal (drawn BEFORE Peak badge so goal dot never obscures text)
+  const goalSx = sx(levelData.goal.cx), goalSy = sy(levelData.goal.cy);
   ctx.fillStyle = '#facc15';
   ctx.beginPath(); ctx.arc(sx(levelData.spawn.x), sy(levelData.spawn.y), 4.5, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = '#34d399';
-  ctx.beginPath(); ctx.arc(sx(levelData.goal.cx), sy(levelData.goal.cy), 5.5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(goalSx, goalSy, 5.5, 0, Math.PI * 2); ctx.fill();
+
+  // Peak / 100% Cleared Badge (collision-avoided against Goal circle)
+  const isCleared = (bestCompletionFrames !== null && bestCompletionFrames > 0);
+  if (isCleared) {
+    ctx.strokeStyle = 'rgba(52,211,153,0.95)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(goalSx, goalSy, 8.5, 0, Math.PI * 2); ctx.stroke();
+    ctx.font = 'bold 10px -apple-system, sans-serif';
+    const lbl = '100% Cleared';
+    const tw = ctx.measureText(lbl).width + 8;
+    const lx = (goalSx - tw - 10 >= 4) ? (goalSx - tw - 10) : Math.min(W - tw - 4, goalSx + 12);
+    const ly = (goalSx - tw - 10 >= 4) ? Math.max(14, goalSy + 3) : Math.max(14, Math.min(H - 6, goalSy + 20));
+    ctx.fillStyle = 'rgba(8,12,24,0.92)';
+    ctx.fillRect(lx - 3, ly - 10, tw, 14);
+    ctx.strokeStyle = 'rgba(52,211,153,0.85)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(lx - 3, ly - 10, tw, 14);
+    ctx.fillStyle = '#34d399';
+    ctx.fillText(lbl, lx + 1, ly);
+  } else if (showDots && archiveData && archiveData.peak_point) {
+    const [px, py, pprog] = archiveData.peak_point;
+    const gx = sx(px), gy = sy(py);
+    ctx.strokeStyle = 'rgba(251,191,36,0.95)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(gx, gy, 7, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath(); ctx.arc(gx, gy, 3.5, 0, Math.PI * 2); ctx.fill();
+    ctx.font = 'bold 10px -apple-system, sans-serif';
+    const lbl = `Peak ${Number(pprog).toFixed(1)}%`;
+    const tw = ctx.measureText(lbl).width + 8;
+    let lx = Math.min(W - tw - 4, gx + 10);
+    let ly = Math.max(14, gy - 6);
+    const overlapsGoal = (goalSx + 7 >= lx - 3 && goalSx - 7 <= lx - 3 + tw && goalSy + 7 >= ly - 10 && goalSy - 7 <= ly + 4);
+    if (overlapsGoal) {
+      lx = (gx - tw - 10 >= 4) ? (gx - tw - 10) : Math.min(W - tw - 4, gx + 10);
+      ly = Math.min(H - 6, Math.max(14, goalSy + 20));
+    }
+    ctx.fillStyle = 'rgba(8,12,24,0.92)';
+    ctx.fillRect(lx - 3, ly - 10, tw, 14);
+    ctx.strokeStyle = 'rgba(251,191,36,0.75)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(lx - 3, ly - 10, tw, 14);
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillText(lbl, lx + 1, ly);
+  }
 
   // Selected Run Trajectory
   if (traj && traj.length) {

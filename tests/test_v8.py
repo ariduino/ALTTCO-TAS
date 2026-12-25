@@ -115,10 +115,10 @@ def test_v8_dashboard_and_monitor_polish_sync_and_ro():
     """Verify Dashboard v8, Phone Monitor /api/archive/points fix & Polish-Sync, and ALTTCO/ read-only."""
     local_client = TestClient(app)
     health = local_client.get("/api/health").json()
-    assert health["version"] == "8.0.0"
+    assert health["version"] == "9.0.0"
 
     dash_html = local_client.get("/").text
-    assert "ALTTCO TAS Control Center v8" in dash_html
+    assert "ALTTCO TAS Control Center v9" in dash_html
     assert "wavefront_band" in dash_html and "wavefront_gap_sec" in dash_html
 
     mon_html = local_client.get("/monitor").text

@@ -430,7 +430,7 @@ def test_dashboard_v3_telemetry_cpu_goal_progress_and_endpoints():
     assert "Gen 5 / 20" in gp_pol["summary"]
 
     client = TestClient(app)
-    assert client.get("/api/health").json()["version"] == "8.0.0"
+    assert client.get("/api/health").json()["version"] == "9.0.0"
 
     for win in ("30m", "2h", "session", "all"):
         r_m = client.get(f"/api/metrics?window={win}")

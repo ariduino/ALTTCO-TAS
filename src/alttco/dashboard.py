@@ -34,7 +34,7 @@ from .replay import filter_index_runs, load_index, load_replay
 from .renderer import probe_video, watch_replay
 from .sync import verify_alttco_untouched
 
-app = FastAPI(title="ALTTCO TAS Control Center", version="8.0.0")
+app = FastAPI(title="ALTTCO TAS Control Center", version="9.0.0")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
@@ -288,7 +288,7 @@ def api_health(request: Request) -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "alttco-tas",
-        "version": "8.0.0",
+        "version": "9.0.0",
         "lan_ip": lan_ip,
         "lan_monitor_url": f"http://{lan_ip}:{port}/monitor" if lan_ip else None,
         "time": time.time(),

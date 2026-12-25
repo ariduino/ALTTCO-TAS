@@ -611,6 +611,7 @@ def train_stage1(
     last_pb_ckpt_cf = best_completion_frames
     wf_prev_band: int | None = None
     wf_prev_gap: float = 0.0
+    wf_prev_lead_pct: float = 0.0
     wf_stagnant_iters: int = 0
 
     dash_cfg_path = get_dashboard_config_path()
@@ -1166,16 +1167,22 @@ def train_stage1(
                 # Track active wavefront gap & periodically prune obsolete legacy cells in Speedrun Mode
                 wf_band: int | None = None
                 wf_gap: float = 0.0
+                wf_lead_pct: float = 0.0
+                wf_lead_sec: float = 0.0
                 if dedicated_speedrun:
                     if session_iters > 0 and session_iters % 50 == 0:
                         env.archive.prune_obsolete_legacy(margin_sec=15.0)
                     wf_band, wf_gap = env.wavefront_info()
-                    if wf_band != wf_prev_band or wf_gap < wf_prev_gap - 0.5:
+                    wf_lead_pct = env.last_wavefront_fast_lead_pct
+                    wf_lead_sec = env.last_wavefront_fast_lead_sec
+                    if wf_band != wf_prev_band or wf_gap < wf_prev_gap - 0.5 or wf_lead_pct > wf_prev_lead_pct + 0.25:
                         wf_stagnant_iters = 0
+                        wf_prev_lead_pct = wf_lead_pct if wf_band != wf_prev_band else max(wf_prev_lead_pct, wf_lead_pct)
                         wf_prev_band = wf_band
                         wf_prev_gap = wf_gap
                     else:
                         wf_stagnant_iters += 1
+                    env.wavefront_stagnant_iters = wf_stagnant_iters
 
                 # Adaptive plateau entropy & curiosity boost (pre-completion only; Speedrun Mode stays sharp)
                 ent_coef, rnd_coef = compute_adaptive_coefs(
@@ -1487,6 +1494,8 @@ def train_stage1(
                     "splits_sec": env.split_summary_sec(),
                     "wavefront_band": wf_band,
                     "wavefront_gap_sec": round(wf_gap, 2),
+                    "wavefront_fast_lead_pct": round(wf_lead_pct, 2),
+                    "wavefront_fast_lead_sec": round(wf_lead_sec, 2),
                     "workers": n_workers,
                     "agents_per_worker": apw,
                     "minibatch_size": last_mb_used,

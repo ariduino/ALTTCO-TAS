@@ -271,7 +271,7 @@ function drawSpark(svgId, pts, series, yMinOpt, yMaxOpt) {
   svg.innerHTML = html;
 }
 
-function drawMap(archive) {
+function drawMap(archive, isCleared) {
   const cv = document.getElementById('monMap');
   if (!cv || !levelData) return;
   const rect = cv.getBoundingClientRect();
@@ -300,14 +300,24 @@ function drawMap(archive) {
       ctx.fillStyle = pt[3] ? 'rgba(56,189,248,0.85)' : 'rgba(167,139,250,0.45)';
       ctx.fillRect(sx(pt[0]) - 1, sy(pt[1]) - 1, 2.2, 2.2);
     }
-    if (archive.peak_point) {
+    if (!isCleared && archive.peak_point) {
       const pp = archive.peak_point;
       ctx.fillStyle = '#fbbf24';
       ctx.beginPath();
       ctx.arc(sx(pp[0]), sy(pp[1]), 4.2, 0, Math.PI * 2);
       ctx.fill();
     }
-    document.getElementById('mMapMeta').textContent = `${Number(archive.count || 0).toLocaleString()} cells · peak ${Number(archive.peak_prog || 0).toFixed(1)}%`;
+  }
+  if (levelData.goal) {
+    ctx.fillStyle = '#34d399';
+    ctx.beginPath();
+    ctx.arc(sx(levelData.goal.cx), sy(levelData.goal.cy), 4.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  if (archive && archive.points && archive.points.length) {
+    document.getElementById('mMapMeta').textContent = isCleared
+      ? `${Number(archive.count || 0).toLocaleString()} cells · 100% cleared`
+      : `${Number(archive.count || 0).toLocaleString()} cells · peak ${Number(archive.peak_prog || 0).toFixed(1)}%`;
   }
 }
 
@@ -466,8 +476,11 @@ async function refreshAll() {
         .filter(k => sp[k] !== null && sp[k] !== undefined)
         .map(k => `${k}%:${sp[k]}s`)
         .join(' · ');
+      const leadPct = Number(last.wavefront_fast_lead_pct || 0);
+      const leadSec = Number(last.wavefront_fast_lead_sec || 0);
+      const wfLeadTxt = leadPct > 0 ? ` · lead ${leadPct.toFixed(1)}% @${leadSec.toFixed(1)}s` : '';
       const wfTxt = (last.wavefront_band !== null && last.wavefront_band !== undefined && Number(last.wavefront_gap_sec || 0) > 0)
-        ? ` · WF ${last.wavefront_band * 10}→${(last.wavefront_band + 1) * 10}% (+${Number(last.wavefront_gap_sec).toFixed(1)}s)`
+        ? ` · WF ${last.wavefront_band * 10}→${(last.wavefront_band + 1) * 10}% (+${Number(last.wavefront_gap_sec).toFixed(1)}s${wfLeadTxt})`
         : '';
       document.getElementById('mTimingLine').textContent = `[${modeTag}] ${Math.round(last.fps || 0).toLocaleString()} FPS · ${bStr} · Host ${Math.round(telem.host_cpu_pct || last.host_cpu_pct || 0)}%` + wfTxt + (spTxt ? ` · Splits ${spTxt}` : '');
 
@@ -492,7 +505,7 @@ async function refreshAll() {
       { color: '#a78bfa', dash: '3,2', get: p => p.rss_gb ?? 0 },
     ], 0);
 
-    drawMap(archive);
+    drawMap(archive, statusBestSec !== null);
 
     const runList = (runs.runs || []).slice(0, 6);
     document.getElementById('mRunsBody').innerHTML = runList.length
