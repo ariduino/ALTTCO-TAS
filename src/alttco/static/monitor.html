@@ -322,7 +322,7 @@ function fmtSplitSec(v) {
   return `${s.toFixed(2)}s`;
 }
 
-function renderSplitsCard(sessionPts, fallbackPts) {
+function renderSplitsCard(sessionPts, fallbackPts, statusBestSec) {
   const body = document.getElementById('mSplitsBody');
   const badge = document.getElementById('mSplitsBadge');
   const src = (sessionPts && sessionPts.length) ? sessionPts : (fallbackPts || []);
@@ -358,6 +358,10 @@ function renderSplitsCard(sessionPts, fallbackPts) {
       curVal = Number(latest.best_completion_frames) / 60.0;
     }
     curVal = (curVal !== null && curVal !== undefined && Number.isFinite(Number(curVal))) ? Number(curVal) : null;
+    if (m.key === '100' && statusBestSec !== null && statusBestSec !== undefined && Number.isFinite(Number(statusBestSec))) {
+      const sb = Number(statusBestSec);
+      curVal = (curVal === null) ? sb : Math.min(curVal, sb);
+    }
 
     let deltaHtml = '<span class="muted">—</span>';
     if (initVal !== null && curVal !== null) {
@@ -398,7 +402,7 @@ async function refreshAll() {
       getJson('/api/status'),
       getJson('/api/metrics?window=2h&max_points=240'),
       getJson('/api/metrics?window=session&max_points=360').catch(() => ({ points: [] })),
-      getJson('/api/archive_points').catch(() => null),
+      getJson('/api/archive/points').catch(() => null),
       getJson('/api/runs?limit=8').catch(() => ({ runs: [] })),
     ]);
     if (!levelData) {
@@ -425,7 +429,8 @@ async function refreshAll() {
 
     const pts = metrics.points || [];
     const sessPts = (sessionMetrics && sessionMetrics.points) ? sessionMetrics.points : [];
-    renderSplitsCard(sessPts, pts);
+    const statusBestSec = (status && status.best_completion_frames) ? Number(status.best_completion_frames) / 60.0 : null;
+    renderSplitsCard(sessPts, pts, statusBestSec);
     const last = pts.length ? pts[pts.length - 1] : null;
     if (last) {
       const pb = Number(last.best_progress || 0);
@@ -439,8 +444,11 @@ async function refreshAll() {
         ? `G ${Math.round(last.godot_pct)}% · Py ${Math.round(last.py_pct)}% · PPO ${Math.round(last.ppo_pct)}%`
         : `${last.device || 'cpu'}`;
       document.getElementById('kBreakdown').textContent = bStr;
-      document.getElementById('kFastest').textContent = last.best_completion_frames
-        ? `${(last.best_completion_frames / 60).toFixed(2)}s` : '—';
+      const metricBestSec = last.best_completion_frames ? Number(last.best_completion_frames) / 60 : null;
+      const effBestSec = (metricBestSec !== null && statusBestSec !== null)
+        ? Math.min(metricBestSec, statusBestSec)
+        : (statusBestSec !== null ? statusBestSec : metricBestSec);
+      document.getElementById('kFastest').textContent = effBestSec !== null ? `${effBestSec.toFixed(2)}s` : '—';
       document.getElementById('kComps').textContent = `${last.completions_total || 0} wins`;
       document.getElementById('kArchive').textContent = Number(last.archive_cells || 0).toLocaleString();
       document.getElementById('kRep').textContent = `action_repeat=${last.action_repeat || 2}`;
@@ -458,7 +466,10 @@ async function refreshAll() {
         .filter(k => sp[k] !== null && sp[k] !== undefined)
         .map(k => `${k}%:${sp[k]}s`)
         .join(' · ');
-      document.getElementById('mTimingLine').textContent = `[${modeTag}] ${Math.round(last.fps || 0).toLocaleString()} FPS · ${bStr} · Host ${Math.round(telem.host_cpu_pct || last.host_cpu_pct || 0)}%` + (spTxt ? ` · Splits ${spTxt}` : '');
+      const wfTxt = (last.wavefront_band !== null && last.wavefront_band !== undefined && Number(last.wavefront_gap_sec || 0) > 0)
+        ? ` · WF ${last.wavefront_band * 10}→${(last.wavefront_band + 1) * 10}% (+${Number(last.wavefront_gap_sec).toFixed(1)}s)`
+        : '';
+      document.getElementById('mTimingLine').textContent = `[${modeTag}] ${Math.round(last.fps || 0).toLocaleString()} FPS · ${bStr} · Host ${Math.round(telem.host_cpu_pct || last.host_cpu_pct || 0)}%` + wfTxt + (spTxt ? ` · Splits ${spTxt}` : '');
 
       document.getElementById('cProgVal').textContent = `${pb.toFixed(1)}% / ${front.toFixed(1)}%`;
       document.getElementById('cFpsVal').textContent = Math.round(last.fps || 0).toLocaleString();

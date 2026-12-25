@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ALTTCO TAS Control Center v7</title>
+<title>ALTTCO TAS Control Center v8</title>
 <style>
   :root {
     --bg: #080c18;
@@ -607,7 +607,7 @@
 
 <!-- Persistent Top Telemetry & Active Job Bar -->
 <header class="topbar">
-  <div class="brand">ALTTCO <span>TAS</span> Control Center <small>v7</small></div>
+  <div class="brand">ALTTCO <span>TAS</span> Control Center <small>v8</small></div>
   <div class="telem-group">
     <div class="pill pill-job" id="jobPill">IDLE</div>
     <div class="top-goal" id="topGoalWrap">
@@ -1641,13 +1641,17 @@ async function refreshCharts() {
       .filter(k => sp[k] !== null && sp[k] !== undefined)
       .map(k => `${k}%:${sp[k]}s`)
       .join(' · ');
+    const wfTxt = (last.wavefront_band !== null && last.wavefront_band !== undefined && Number(last.wavefront_gap_sec || 0) > 0)
+      ? `WF ${last.wavefront_band * 10}→${(last.wavefront_band + 1) * 10}% (+${Number(last.wavefront_gap_sec).toFixed(1)}s)`
+      : '';
+    const fpsSub = [wfTxt, splitSummary].filter(Boolean).join(' | ') || 'Physics FPS';
     document.getElementById('trainStats').innerHTML = `
       <div class="stat-box"><div class="v">${Number(last.iteration || 0).toLocaleString()}</div><div class="k">Iteration (${modeTag})</div></div>
       <div class="stat-box"><div class="v">${fmtNum(last.global_step || 0, 0)}</div><div class="k">Global Steps</div></div>
       <div class="stat-box"><div class="v">${Number(last.best_progress || 0).toFixed(2)}%</div><div class="k">Verified Frame-0 PB</div></div>
       <div class="stat-box"><div class="v warn">${Number(peak).toFixed(2)}%</div><div class="k">Frontier Peak</div></div>
       <div class="stat-box"><div class="v purple">${Number(last.archive_cells || 0).toLocaleString()}</div><div class="k">Archive Cells</div></div>
-      <div class="stat-box"><div class="v good">${Math.round(last.fps || 0).toLocaleString()}</div><div class="k">${splitSummary || 'Physics FPS'}</div></div>
+      <div class="stat-box"><div class="v good">${Math.round(last.fps || 0).toLocaleString()}</div><div class="k">${fpsSub}</div></div>
     `;
     document.getElementById('trainIterRows').innerHTML = pts.slice(-25).reverse().map(p => {
       const fp = p.frontier_peak_prog ?? p.iter_best_prog ?? p.best_progress ?? 0;

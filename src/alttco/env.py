@@ -186,17 +186,87 @@ class GoExploreArchive:
                         break
         return pool
 
+    def _band_fastest_sec(self) -> dict[int, float]:
+        """Return fastest prefix time (sec) per 10% band, preferring grounded cells."""
+        gnd_min: dict[int, int] = {}
+        any_min: dict[int, int] = {}
+        for c in self.cells.values():
+            b = max(0, min(9, int(c.progress_pct // 10.0)))
+            plen = len(c.action_prefix)
+            if b not in any_min or plen < any_min[b]:
+                any_min[b] = plen
+            if c.state.get("on_floor"):
+                if b not in gnd_min or plen < gnd_min[b]:
+                    gnd_min[b] = plen
+        out: dict[int, float] = {}
+        for b in range(10):
+            if b in gnd_min:
+                out[b] = gnd_min[b] / float(PHYSICS_HZ)
+            elif b in any_min:
+                out[b] = any_min[b] / float(PHYSICS_HZ)
+        return out
+
+    def find_wavefront_band(
+        self, best_completion_frames: int | None = None
+    ) -> tuple[int | None, float, int | None]:
+        """Identify the active wavefront bottleneck band with the largest forward time gap.
+
+        Returns (primary_band, primary_gap_sec, runner_up_band).
+        """
+        fastest = self._band_fastest_sec()
+        pop = sorted(fastest.keys())
+        gaps: list[tuple[float, int]] = []
+        for idx in range(len(pop) - 1):
+            b1, b2 = pop[idx], pop[idx + 1]
+            gap = max(0.0, fastest[b2] - fastest[b1])
+            gaps.append((gap, b1))
+        if 9 in fastest and best_completion_frames is not None and best_completion_frames > 0:
+            gap9 = max(0.0, (best_completion_frames / float(PHYSICS_HZ)) - fastest[9])
+            gaps.append((gap9, 9))
+        if not gaps:
+            return None, 0.0, None
+        gaps.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+        primary_gap, primary_band = gaps[0]
+        runner_up_band = gaps[1][1] if len(gaps) > 1 else None
+        return primary_band, float(primary_gap), runner_up_band
+
+    def prune_obsolete_legacy(self, margin_sec: float = 15.0) -> int:
+        """Prune stale cells in band b that are > margin_sec slower than band b+1's fastest cell."""
+        fastest = self._band_fastest_sec()
+        bands: dict[int, list[ArchiveCell]] = {}
+        for c in self.cells.values():
+            b = max(0, min(9, int(c.progress_pct // 10.0)))
+            bands.setdefault(b, []).append(c)
+        pruned = 0
+        for b, b_cells in bands.items():
+            if (b + 1) not in fastest or len(b_cells) <= 5:
+                continue
+            cutoff_frames = (fastest[b + 1] + margin_sec) * float(PHYSICS_HZ)
+            b_cells_sorted = sorted(
+                b_cells,
+                key=lambda c: (0 if c.state.get("on_floor") else 1, len(c.action_prefix)),
+            )
+            # Always keep at least the top 5 cells in the band
+            for c in b_cells_sorted[5:]:
+                if len(c.action_prefix) > cutoff_frames:
+                    if self.cells.pop(c.key, None) is not None:
+                        pruned += 1
+        return pruned
+
     def sample(
         self,
         best_completion_frames: int | None = None,
         speedrun_mode: bool = False,
         band_weights: list[float] | None = None,
+        wavefront_band: int | None = None,
+        runner_up_band: int | None = None,
     ) -> ArchiveCell | None:
         if not self.cells:
             return None
         items = list(self.cells.values())
 
-        # Dedicated Speedrun Mode (v7): 10-band slow-split-weighted pace sampling across 0-100%
+        # Dedicated Speedrun Mode (v8 Wavefront Relay):
+        # 55% concentrated on active wavefront gap band, 25% runner-up, 20% broad 10-band pace sampling
         if speedrun_mode:
             if best_completion_frames is not None:
                 fast_items = [c for c in items if len(c.action_prefix) < best_completion_frames]
@@ -207,11 +277,24 @@ class GoExploreArchive:
                 b = max(0, min(9, int(c.progress_pct // 10.0)))
                 bands.setdefault(b, []).append(c)
             pop_bands = sorted(bands.keys())
-            b_weights = [
-                max(0.25, float(band_weights[b])) if (band_weights and b < len(band_weights)) else 1.0
-                for b in pop_bands
-            ]
-            chosen_band = self.rng.choices(pop_bands, weights=b_weights, k=1)[0]
+            if wavefront_band is not None and wavefront_band in bands:
+                r_wf = self.rng.random()
+                if r_wf < 0.55:
+                    chosen_band = wavefront_band
+                elif r_wf < 0.80 and runner_up_band is not None and runner_up_band in bands:
+                    chosen_band = runner_up_band
+                else:
+                    b_weights = [
+                        max(0.25, float(band_weights[b])) if (band_weights and b < len(band_weights)) else 1.0
+                        for b in pop_bands
+                    ]
+                    chosen_band = self.rng.choices(pop_bands, weights=b_weights, k=1)[0]
+            else:
+                b_weights = [
+                    max(0.25, float(band_weights[b])) if (band_weights and b < len(band_weights)) else 1.0
+                    for b in pop_bands
+                ]
+                chosen_band = self.rng.choices(pop_bands, weights=b_weights, k=1)[0]
             band_items = bands[chosen_band]
             gnd = [c for c in band_items if c.state.get("on_floor")]
             cand_pool = gnd if gnd else band_items
@@ -463,11 +546,13 @@ class GodotVecEnv:
         self.num_envs = self.num_workers * self.agents_per_worker
         self.max_episode_frames = max_episode_frames
         self.max_archive_prefix_frames = max(1, int(max_archive_prefix_frames))
-        self.frontier_budget_frames = min(max_episode_frames, 2400)
-        self.no_progress_frames = max(120, min(max_episode_frames, int(no_progress_frames)))
         self.training_mode: str = "speedrun" if str(training_mode).lower() == "speedrun" else "standard"
+        self.frontier_budget_frames = min(max_episode_frames, 3600 if self.training_mode == "speedrun" else 2400)
+        self.no_progress_frames = max(120, min(max_episode_frames, int(no_progress_frames)))
         self.best_completion_frames: int | None = None
         self.best_split_frames: dict[int, int] = {}
+        self.last_wavefront_band: int | None = None
+        self.last_wavefront_gap_sec: float = 0.0
         self.last_godot_ipc_s: float = 0.0
         self.frontier_prob = frontier_prob
         self.action_repeat = 1 if self.training_mode == "speedrun" else max(1, int(action_repeat))
@@ -531,6 +616,13 @@ class GodotVecEnv:
             f = self.best_split_frames.get(m)
             out[str(m)] = round(f / float(PHYSICS_HZ), 2) if f is not None else None
         return out
+
+    def wavefront_info(self) -> tuple[int | None, float]:
+        """Return (wavefront_band, wavefront_gap_sec) for live telemetry & stagnation detection."""
+        wf_band, wf_gap, _ru = self.archive.find_wavefront_band(self.best_completion_frames)
+        self.last_wavefront_band = wf_band
+        self.last_wavefront_gap_sec = round(wf_gap, 2)
+        return wf_band, float(wf_gap)
 
     def set_speedrun_target(self, best_completion_frames: int | None) -> int:
         """Activate/update post-completion speedrun optimization mode.
@@ -812,8 +904,9 @@ class GodotVecEnv:
             vel_align = np.maximum(np.float32(0.0), (vxs * gdx_arr + vys * gdy_arr) * np.float32(1.0 / 120.0))
             rewards += np.float32(self.w_vel * rep) * np.minimum(vel_align, np.float32(2.5))
             acts_u8 = np.asarray(actions, dtype=np.uint8) & np.uint8(7)
-            socd_or_idle = (acts_u8 == 0) | (acts_u8 == 3) | (acts_u8 == 7) | (spd_arr < 5.0)
-            rewards -= np.where(socd_or_idle, np.float32(self.w_idle_socd * rep), np.float32(0.0))
+            is_frozen_arr = np.fromiter((bool(s["is_frozen"]) for s in states), dtype=bool, count=n)
+            socd_jitter = (~is_frozen_arr) & ((acts_u8 == 3) | (acts_u8 == 7))
+            rewards -= np.where(socd_jitter, np.float32(self.w_idle_socd * rep), np.float32(0.0))
         self.ep_best_dist = np.where(improved_mask, dpx_arr, self.ep_best_dist)
         self.ep_best_prog = np.maximum(self.ep_best_prog, prog_arr)
 
@@ -1004,6 +1097,12 @@ class GodotVecEnv:
         # Pre-sample cells deterministically on main thread, then fan out restore/reset IPC concurrently.
         if to_reset_by_worker:
             b_weights = self.band_sampling_weights() if dedicated_sr else None
+            wf_band: int | None = None
+            ru_band: int | None = None
+            if dedicated_sr:
+                wf_band, wf_gap, ru_band = self.archive.find_wavefront_band(self.best_completion_frames)
+                self.last_wavefront_band = wf_band
+                self.last_wavefront_gap_sec = round(wf_gap, 2)
             reset_plans: dict[int, tuple[list[tuple[int, int, ArchiveCell]], list[int]]] = {}
             for wid, aids in to_reset_by_worker.items():
                 restores_w: list[tuple[int, int, ArchiveCell]] = []
@@ -1020,6 +1119,8 @@ class GodotVecEnv:
                             best_completion_frames=self.best_completion_frames,
                             speedrun_mode=dedicated_sr,
                             band_weights=b_weights,
+                            wavefront_band=wf_band,
+                            runner_up_band=ru_band,
                         )
                         if cell is not None:
                             restores_w.append((aid, env_i, cell))

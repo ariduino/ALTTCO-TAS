@@ -34,13 +34,99 @@ from .level_inspector import LevelMap
 from .replay import load_index, load_replay, rle_decode
 
 
-def _mutate_actions(base: list[int], rng: random.Random) -> list[int]:
-    """Apply TAS-grade 1-frame mutation operators."""
+def detect_stall_loops(
+    state_trace: list[tuple[float, float, bool, bool, float]],
+    min_gap_frames: int = 30,
+    pos_tol: float = 12.0,
+    max_loops: int = 32,
+) -> list[tuple[int, int]]:
+    """Detect state-revisit loops (falls/stalls) in a per-frame state trace.
+
+    Each trace entry is (x, y, on_floor, is_frozen, freeze_time_left).
+    Returns up to `max_loops` deduplicated (f1, f2) pairs sorted longest-first.
+    """
+    n = len(state_trace)
+    if n < min_gap_frames + 2:
+        return []
+    inv_tol = 1.0 / max(1.0, float(pos_tol))
+    # Keep earliest occurrences per bucket (stride 2 frames for speed)
+    buckets: dict[tuple[int, int, bool, bool], list[int]] = {}
+    raw_loops: list[tuple[int, int]] = []
+    for f2 in range(0, n, 2):
+        x2, y2, fl2, fr2, ft2 = state_trace[f2]
+        bx = int(round(x2 * inv_tol))
+        by = int(round(y2 * inv_tol))
+        best_f1: int | None = None
+        for dbx in (-1, 0, 1):
+            for dby in (-1, 0, 1):
+                cands = buckets.get((bx + dbx, by + dby, fl2, fr2))
+                if not cands:
+                    continue
+                for f1 in cands:
+                    if f2 - f1 < min_gap_frames:
+                        break
+                    x1, y1, _fl1, _fr1, ft1 = state_trace[f1]
+                    if (
+                        abs(x1 - x2) <= pos_tol
+                        and abs(y1 - y2) <= pos_tol
+                        and abs(ft1 - ft2) <= 2.0
+                    ):
+                        best_f1 = f1
+                        break
+                if best_f1 is not None:
+                    break
+            if best_f1 is not None:
+                break
+        if best_f1 is not None:
+            raw_loops.append((best_f1, f2))
+        bkey = (bx, by, fl2, fr2)
+        blist = buckets.setdefault(bkey, [])
+        if len(blist) < 4:
+            blist.append(f2)
+
+    if not raw_loops:
+        return []
+    raw_loops.sort(key=lambda pair: -(pair[1] - pair[0]))
+    deduped: list[tuple[int, int]] = []
+    for f1, f2 in raw_loops:
+        overlaps = False
+        for d1, d2 in deduped:
+            inter = max(0, min(f2, d2) - max(f1, d1))
+            if inter > 0.65 * min(f2 - f1, d2 - d1):
+                overlaps = True
+                break
+        if not overlaps:
+            deduped.append((f1, f2))
+            if len(deduped) >= max_loops:
+                break
+    return deduped
+
+
+def _mutate_actions(
+    base: list[int],
+    rng: random.Random,
+    loop_candidates: list[tuple[int, int]] | None = None,
+) -> list[int]:
+    """Apply TAS-grade 1-frame mutation operators (plus loop/stall excision when detected)."""
     if not base:
         return [rng.randint(0, 7) for _ in range(120)]
     arr = list(base)
     n = len(arr)
-    op = rng.choice(["trim", "shift_edge", "window_reroll", "socd_micro", "dup_frame"])
+    if loop_candidates and rng.random() < 0.35:
+        op = "stall_excision"
+    else:
+        op = rng.choice(["trim", "shift_edge", "window_reroll", "socd_micro", "dup_frame"])
+
+    if op == "stall_excision" and loop_candidates:
+        weights = [max(1.0, float(f2 - f1)) for f1, f2 in loop_candidates]
+        f1, f2 = rng.choices(loop_candidates, weights=weights, k=1)[0]
+        d1 = rng.randint(-6, 6)
+        d2 = rng.randint(-6, 6)
+        lo = max(0, min(n - 1, f1 + d1))
+        hi = max(0, min(n, f2 + d2))
+        if hi > lo + 10 and (n - (hi - lo)) >= 10:
+            del arr[lo:hi]
+        return arr
 
     if op == "trim" and n > 20:
         # Segment trim: delete 1-5 frames
@@ -112,6 +198,7 @@ def _eval_batch_on_worker(
     seed_prog_curve: list[float] | None = None,
     pace_margin_pct: float = 8.0,
     record_curve: bool = False,
+    record_state_trace: bool = False,
 ) -> list[dict[str, Any]]:
     """Evaluate len(candidates) == worker.num_agents replays in parallel from frame 0.
 
@@ -134,6 +221,7 @@ def _eval_batch_on_worker(
     done_flags = [False] * n
     frames_eval = 0
     curve0: list[float] = []
+    state_trace0: list[tuple[float, float, bool, bool, float]] = []
 
     for f in range(max_len):
         acts = [
@@ -180,6 +268,17 @@ def _eval_batch_on_worker(
                 all_done = False
         if record_curve:
             curve0.append(best_prog[0])
+        if record_state_trace and states:
+            st0 = states[0]
+            state_trace0.append(
+                (
+                    float(st0["x"]),
+                    float(st0["y"]),
+                    bool(st0["on_floor"]),
+                    bool(st0["is_frozen"]),
+                    float(st0.get("freeze_time_left", 0.0)),
+                )
+            )
         if all_done:
             break
 
@@ -197,6 +296,8 @@ def _eval_batch_on_worker(
         }
         if record_curve and i == 0:
             item["prog_curve"] = curve0
+        if record_state_trace and i == 0:
+            item["state_trace"] = state_trace0
         out.append(item)
     return out
 
@@ -335,17 +436,23 @@ def polish_replay(
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(n_workers, CPU_COUNT))
         workers = list(pool.map(lambda wid: GodotWorker(apw, wid), range(n_workers)))
         try:
-            # Evaluate seed baseline & record per-frame progress curve for fast early-abort
+            # Evaluate seed baseline, record per-frame progress curve & detect stall loops for excision
             padded = [best_actions] + [best_actions] * (apw - 1)
-            base_res = _eval_batch_on_worker(workers[0], padded, level_map, record_curve=True)[0]
+            base_res = _eval_batch_on_worker(
+                workers[0], padded, level_map, record_curve=True, record_state_trace=True
+            )[0]
             seed_prog_curve: list[float] | None = base_res.pop("prog_curve", None)
+            seed_trace = base_res.pop("state_trace", None) or []
+            loop_candidates = detect_stall_loops(seed_trace)
             best_metrics = base_res
             seed_summary = (
                 f"DONE {base_res['completion_frames']}f"
                 if base_res["completed"]
                 else f"prog={base_res['max_progress_pct']:.2f}% @f{base_res['peak_progress_frame']}"
             )
-            console.print(f"  [dim]Seed baseline:[/] {seed_summary}")
+            console.print(
+                f"  [dim]Seed baseline:[/] {seed_summary} | detected {len(loop_candidates)} stall loop(s)"
+            )
 
             while stop_reason is None and not stop_requested:
                 # Live mid-polish core rescale check at generation boundary
@@ -369,7 +476,7 @@ def polish_replay(
                         console.print(f"  [bold cyan][Live Rescale][/] polisher workers {old_nw} -> {n_workers}")
 
                 gen += 1
-                cands = [_mutate_actions(best_actions, rng) for _ in range(population)]
+                cands = [_mutate_actions(best_actions, rng, loop_candidates=loop_candidates) for _ in range(population)]
                 # Chunk across workers
                 batch_size = n_workers * apw
                 gen_best_act: list[int] | None = None
@@ -452,6 +559,14 @@ def polish_replay(
 
                 if improved_this_gen:
                     no_improve_gens = 0
+                    # Refresh pace curve & stall loop targets against the newly tightened PB
+                    padded_pb = [best_actions] + [best_actions] * (apw - 1)
+                    pb_eval = _eval_batch_on_worker(
+                        workers[0], padded_pb, level_map, record_curve=True, record_state_trace=True
+                    )[0]
+                    seed_prog_curve = pb_eval.pop("prog_curve", seed_prog_curve)
+                    pb_trace = pb_eval.pop("state_trace", None) or []
+                    loop_candidates = detect_stall_loops(pb_trace)
                 else:
                     no_improve_gens += 1
                     if gen % 5 == 0 or (gen_limit is not None and gen == gen_limit):

@@ -191,6 +191,9 @@ def test_v5_resume_v3_checkpoint_upgrades_bfs_to_v4():
     h_bench = _sha256(BENCHMARK_PATH)
     h_idx = _sha256(RUNS_INDEX_PATH)
 
+    live_meta = torch.load(live_ckpt, map_location="cpu", weights_only=False)
+    orig_arch_len = len((live_meta.get("env_state") or {}).get("archive", []))
+
     res = train_stage1(
         preset="quiet",
         cores=1,
@@ -206,7 +209,7 @@ def test_v5_resume_v3_checkpoint_upgrades_bfs_to_v4():
     )
     iso_ck = torch.load(get_checkpoints_dir() / "latest.pt", map_location="cpu", weights_only=False)
     assert iso_ck["bfs_version"] == 4
-    assert len(iso_ck["env_state"]["archive"]) >= 2000
+    assert len(iso_ck["env_state"]["archive"]) >= min(2048, orig_arch_len)
     assert res["stop_reason"] == "max_iterations"
 
     # Live files completely untouched

@@ -153,12 +153,16 @@ def compute_adaptive_coefs(
     last_entropy: float,
     speedrun_mode: bool,
     dedicated_speedrun: bool = False,
+    wavefront_stagnant_iters: int = 0,
 ) -> tuple[float, float]:
-    """Compute adaptive (ent_coef, rnd_coef) with plateau & low-entropy guards."""
+    """Compute adaptive (ent_coef, rnd_coef) with plateau, low-entropy & wavefront guards."""
     if dedicated_speedrun:
-        # Sharp speedrun policy (~0.50 entropy sweet spot) with low-entropy collapse guard
+        # Sharp speedrun policy (~0.50 entropy sweet spot) with low-entropy & wavefront stagnation guards
         low_ent = min(1.0, max(0.0, (0.50 - last_entropy) / 0.25)) if last_entropy > 0.0 else 0.0
-        return 0.005 + 0.009 * low_ent, 0.05 + 0.05 * low_ent
+        wf_boost = min(1.0, max(0.0, (wavefront_stagnant_iters - 300) / 300.0))
+        ent_coef = 0.005 + 0.009 * max(low_ent, 0.78 * wf_boost)
+        rnd_coef = 0.05 + 0.05 * max(low_ent, wf_boost)
+        return ent_coef, rnd_coef
     if speedrun_mode:
         return 0.004, 0.05
     plateau_factor = min(1.0, max(0.0, (no_improve_iters - 150) / 300.0))
@@ -605,6 +609,9 @@ def train_stage1(
     last_ppo_wall_ms = 0.0
     last_pb_ckpt_prog = best_progress
     last_pb_ckpt_cf = best_completion_frames
+    wf_prev_band: int | None = None
+    wf_prev_gap: float = 0.0
+    wf_stagnant_iters: int = 0
 
     dash_cfg_path = get_dashboard_config_path()
     last_cfg_mtime, last_cfg_rev, _, _ = _read_live_core_config(dash_cfg_path)
@@ -1070,6 +1077,60 @@ def train_stage1(
                         )
                     else:
                         frontier_peak_prog = max(frontier_peak_prog, env.archive_peak_prog)
+                        if dedicated_speedrun:
+                            # Merge any faster verified AI splits (e.g. newly Stage-2-polished PB) into kept archive
+                            idx_runs = load_index(get_runs_index_path()).get("runs", [])
+                            ai_runs = [
+                                r for r in idx_runs
+                                if r.get("source") != "human" and "human" not in (r.get("tags") or [])
+                            ]
+                            ai_runs.sort(
+                                key=lambda r: (
+                                    0 if r.get("completed") else 1,
+                                    r.get("completion_frames")
+                                    if r.get("completed") and r.get("completion_frames") is not None
+                                    else 10**9,
+                                    -float(r.get("max_progress_pct", 0.0)),
+                                )
+                            )
+                            merged_n = 0
+                            for r in ai_runs[:1]:
+                                rpath = get_runs_dir() / Path(r["file"]).name
+                                if rpath.exists():
+                                    try:
+                                        rd = load_replay(rpath)
+                                        raw_seq = bytes(rle_decode(rd.get("inputs_rle", [])))
+                                        if raw_seq:
+                                            snaps = _seed_archive_from_verified_actions(
+                                                [raw_seq], level_map, step_interval_frames=90
+                                            )
+                                            for st_s, blob_s, pref_s, dpx_s, prog_s in snaps:
+                                                if env.archive.maybe_add(
+                                                    st_s,
+                                                    blob_s,
+                                                    pref_s,
+                                                    dpx_s,
+                                                    prog_s,
+                                                    interesting=True,
+                                                    best_completion_frames=best_completion_frames,
+                                                ):
+                                                    c_s = env.archive.cells.get(env.archive.cell_key(st_s))
+                                                    if c_s is not None:
+                                                        c_s.verified_frame0 = True
+                                                    merged_n += 1
+                                                if prog_s >= 5.0 and len(pref_s) > 0:
+                                                    m_band = min(100, int(prog_s // 5.0) * 5)
+                                                    prev_sf = env.best_split_frames.get(m_band)
+                                                    if prev_sf is None or len(pref_s) < prev_sf:
+                                                        env.best_split_frames[m_band] = len(pref_s)
+                                    except Exception:
+                                        pass
+                            wf_b0, wf_g0 = env.wavefront_info()
+                            console.print(
+                                f"[bold magenta]Dedicated Speedrun Mode (v8 Wavefront):[/] kept {len(env.archive.cells)} archive cells "
+                                f"(merged {merged_n} faster splits from best verified AI run) | "
+                                f"active wavefront={wf_b0} (+{wf_g0:.1f}s) | splits={env.split_summary_sec()}"
+                            )
             if best_completion_frames is not None:
                 _activate_speedrun_mode(env, best_completion_frames, None)
             obs = env.reset_all()
@@ -1102,12 +1163,27 @@ def train_stage1(
                             f"({old_envs} -> {n_envs} agents, torch_threads={torch_threads})"
                         )
 
+                # Track active wavefront gap & periodically prune obsolete legacy cells in Speedrun Mode
+                wf_band: int | None = None
+                wf_gap: float = 0.0
+                if dedicated_speedrun:
+                    if session_iters > 0 and session_iters % 50 == 0:
+                        env.archive.prune_obsolete_legacy(margin_sec=15.0)
+                    wf_band, wf_gap = env.wavefront_info()
+                    if wf_band != wf_prev_band or wf_gap < wf_prev_gap - 0.5:
+                        wf_stagnant_iters = 0
+                        wf_prev_band = wf_band
+                        wf_prev_gap = wf_gap
+                    else:
+                        wf_stagnant_iters += 1
+
                 # Adaptive plateau entropy & curiosity boost (pre-completion only; Speedrun Mode stays sharp)
                 ent_coef, rnd_coef = compute_adaptive_coefs(
                     no_improve_iters,
                     last_iter_entropy,
                     speedrun_mode_active,
                     dedicated_speedrun=dedicated_speedrun,
+                    wavefront_stagnant_iters=wf_stagnant_iters,
                 )
 
                 t_iter = time.perf_counter()
@@ -1409,6 +1485,8 @@ def train_stage1(
                     "device": eff_mode,
                     "training_mode": eff_training_mode,
                     "splits_sec": env.split_summary_sec(),
+                    "wavefront_band": wf_band,
+                    "wavefront_gap_sec": round(wf_gap, 2),
                     "workers": n_workers,
                     "agents_per_worker": apw,
                     "minibatch_size": last_mb_used,
