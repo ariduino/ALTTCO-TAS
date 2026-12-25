@@ -215,8 +215,20 @@ class GoExploreArchive:
             band_items = bands[chosen_band]
             gnd = [c for c in band_items if c.state.get("on_floor")]
             cand_pool = gnd if gnd else band_items
-            cand_pool.sort(key=lambda c: (len(c.action_prefix), -c.progress_pct))
-            top_k = cand_pool[: min(12, len(cand_pool))]
+
+            # Rank by pace (progress / sec) so high-progress fast cells beat slow band-bottom cells,
+            # AND always include the leading-edge cells advancing into the next band!
+            def _pace(c: ArchiveCell) -> float:
+                return c.progress_pct / max(0.5, len(c.action_prefix) / float(PHYSICS_HZ))
+
+            by_pace = sorted(cand_pool, key=lambda c: (_pace(c), c.progress_pct), reverse=True)[:8]
+            seen_k = {c.key for c in by_pace}
+            by_lead = [
+                c
+                for c in sorted(cand_pool, key=lambda c: (c.progress_pct, _pace(c)), reverse=True)
+                if c.key not in seen_k
+            ][:4]
+            top_k = by_pace + by_lead
             weights = [
                 max(0.05, (1.4 if not c.state.get("is_frozen") else 0.75) / math.sqrt(c.visits))
                 for c in top_k
@@ -358,7 +370,7 @@ class GoExploreArchive:
                 b_items.sort(
                     key=lambda c: (
                         0 if c.state.get("on_floor") else 1,
-                        len(c.action_prefix),
+                        -(c.progress_pct / max(0.5, len(c.action_prefix) / float(PHYSICS_HZ))),
                         -c.progress_pct,
                     )
                 )
@@ -852,6 +864,11 @@ class GodotVecEnv:
             if dpx < self.global_best_dist:
                 self.global_best_dist = dpx
             existing_cell = self.archive.cells.get(ckey)
+            wants_faster_replace = bool(
+                speedrun_active
+                and existing_cell is not None
+                and len(self.ep_actions[i]) < len(existing_cell.action_prefix)
+            )
             if (
                 speedrun_active
                 and existing_cell is not None
@@ -865,9 +882,9 @@ class GodotVecEnv:
                 and not bool(existing_cell.state.get("on_floor", False))
             )
             completed = bool(completed_arr[i])
-            if not completed and (existing_cell is None or interesting or wants_floor_upgrade):
+            if not completed and (existing_cell is None or interesting or wants_floor_upgrade or wants_faster_replace):
                 if len(self.ep_actions[i]) <= eff_prefix_cap:
-                    if interesting or cnt == 1 or wants_floor_upgrade:
+                    if interesting or cnt == 1 or wants_floor_upgrade or wants_faster_replace:
                         snap_candidates.append((i, st, dpx, prog, interesting))
 
             # 5% Split PB tracking & bonus in Dedicated Speedrun Mode

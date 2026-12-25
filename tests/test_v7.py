@@ -87,9 +87,12 @@ def test_v7_parallel_snapshot_restore_and_speedrun_env():
 
 
 def test_v7_dedicated_speedrun_training_and_standard_preserved():
-    """Verify training_mode='speedrun' runs at rep=1, ent_coef=0.002, fresh archive resume, & preserves standard mode."""
+    """Verify training_mode='speedrun' runs at rep=1, low-entropy guard, fresh archive resume, & preserves standard mode."""
     e_sr, r_sr = compute_adaptive_coefs(0, 0.8, speedrun_mode=True, dedicated_speedrun=True)
-    assert abs(e_sr - 0.002) < 1e-6 and abs(r_sr - 0.03) < 1e-6
+    assert abs(e_sr - 0.005) < 1e-6 and abs(r_sr - 0.05) < 1e-6
+    # Low-entropy guard ramps ent_coef up sharply if entropy drops below 0.50
+    e_low, r_low = compute_adaptive_coefs(0, 0.20, speedrun_mode=True, dedicated_speedrun=True)
+    assert e_low >= 0.013 and r_low >= 0.09
     e_std, r_std = compute_adaptive_coefs(0, 0.8, speedrun_mode=False, dedicated_speedrun=False)
     assert abs(e_std - 0.008) < 1e-6 and abs(r_std - 0.20) < 1e-6
 
@@ -118,7 +121,7 @@ def test_v7_dedicated_speedrun_training_and_standard_preserved():
     rows = [json.loads(l) for l in get_metrics_path().read_text(encoding="utf-8").splitlines() if l.strip()]
     assert rows[-1]["training_mode"] == "speedrun"
     assert rows[-1]["action_repeat"] == 1
-    assert abs(rows[-1]["ent_coef"] - 0.002) < 1e-6
+    assert 0.005 <= rows[-1]["ent_coef"] <= 0.0141
     assert "splits_sec" in rows[-1]
 
     iso_ck = torch.load(get_checkpoints_dir() / "latest.pt", map_location="cpu", weights_only=False)

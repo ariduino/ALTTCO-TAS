@@ -154,9 +154,11 @@ def compute_adaptive_coefs(
     speedrun_mode: bool,
     dedicated_speedrun: bool = False,
 ) -> tuple[float, float]:
-    """Compute adaptive (ent_coef, rnd_coef) with plateau exploration boost (pre-completion only)."""
+    """Compute adaptive (ent_coef, rnd_coef) with plateau & low-entropy guards."""
     if dedicated_speedrun:
-        return 0.002, 0.03
+        # Sharp speedrun policy (~0.50 entropy sweet spot) with low-entropy collapse guard
+        low_ent = min(1.0, max(0.0, (0.50 - last_entropy) / 0.25)) if last_entropy > 0.0 else 0.0
+        return 0.005 + 0.009 * low_ent, 0.05 + 0.05 * low_ent
     if speedrun_mode:
         return 0.004, 0.05
     plateau_factor = min(1.0, max(0.0, (no_improve_iters - 150) / 300.0))
@@ -961,8 +963,9 @@ def train_stage1(
         ) as env:
             if resume_env_state is not None:
                 if dedicated_speedrun and speedrun_fresh_archive:
-                    # Shed slow legacy exploration prefixes while keeping weights, RND, visit_counts & PB target;
-                    # archive immediately rebuilds clean, fast Frame-0 splits across all 10 tower bands.
+                    # Shed legacy stalled archive blobs while keeping weights, RND, visit_counts & PB target,
+                    # then seed clean zero-drift Frame-0 splits across all 10 bands from the fastest verified AI win
+                    # (100% pure AI, never human) and initialize real 5% split baselines immediately!
                     env.load_resume_state(
                         {
                             "visit_counts": resume_env_state.get("visit_counts", {}),
@@ -970,9 +973,56 @@ def train_stage1(
                         },
                         rescore_bfs=False,
                     )
+                    idx_runs = load_index(get_runs_index_path()).get("runs", [])
+                    ai_runs = [
+                        r for r in idx_runs
+                        if r.get("source") != "human" and "human" not in (r.get("tags") or [])
+                    ]
+                    ai_runs.sort(
+                        key=lambda r: (
+                            0 if r.get("completed") else 1,
+                            r.get("completion_frames")
+                            if r.get("completed") and r.get("completion_frames") is not None
+                            else 10**9,
+                            -float(r.get("max_progress_pct", 0.0)),
+                        )
+                    )
+                    seed_seq: bytes | None = None
+                    for r in ai_runs[:1]:
+                        rpath = get_runs_dir() / Path(r["file"]).name
+                        if rpath.exists():
+                            try:
+                                rd = load_replay(rpath)
+                                raw_seq = bytes(rle_decode(rd.get("inputs_rle", [])))
+                                if raw_seq:
+                                    seed_seq = raw_seq
+                            except Exception:
+                                pass
+                    seeded_n = 0
+                    if seed_seq:
+                        snaps = _seed_archive_from_verified_actions([seed_seq], level_map, step_interval_frames=90)
+                        for st_s, blob_s, pref_s, dpx_s, prog_s in snaps:
+                            if env.archive.maybe_add(
+                                st_s,
+                                blob_s,
+                                pref_s,
+                                dpx_s,
+                                prog_s,
+                                interesting=True,
+                                best_completion_frames=best_completion_frames,
+                            ):
+                                c_s = env.archive.cells.get(env.archive.cell_key(st_s))
+                                if c_s is not None:
+                                    c_s.verified_frame0 = True
+                                seeded_n += 1
+                            if prog_s >= 5.0 and len(pref_s) > 0:
+                                m_band = min(100, int(prog_s // 5.0) * 5)
+                                prev_sf = env.best_split_frames.get(m_band)
+                                if prev_sf is None or len(pref_s) < prev_sf:
+                                    env.best_split_frames[m_band] = len(pref_s)
                     console.print(
-                        "[bold magenta]Dedicated Speedrun Mode:[/] starting fresh Frame-0 split archive "
-                        "(keeping trained policy/RND weights & PB target) so fast 0->100% climbs replace legacy stalls."
+                        f"[bold magenta]Dedicated Speedrun Mode:[/] seeded {seeded_n} zero-drift Frame-0 split cells "
+                        f"across all 10 bands from fastest verified AI run (splits={env.split_summary_sec()})."
                     )
                 elif snapshot_upgraded:
                     # Restore visit_counts only; drop drifted v2 archive blobs and re-seed from verified AI runs
