@@ -114,6 +114,28 @@ class _ProcessCpuTracker:
         return rss_total / (1024.0**3), cpu_cores, host_pct
 
 
+def compute_torch_num_threads(target_cores: int) -> int:
+    """Map target worker core count to a proportional PyTorch intra-op CPU thread budget."""
+    c = max(1, int(target_cores))
+    if c <= 2:
+        return 1
+    if c <= 6:
+        return 2
+    if c <= 10:
+        return 4
+    return min(6, c)
+
+
+def _apply_cpu_thread_budget(target_cores: int) -> int:
+    """Apply proportional PyTorch CPU thread cap so low-core modes reduce total CPU usage."""
+    n_threads = compute_torch_num_threads(target_cores)
+    try:
+        torch.set_num_threads(n_threads)
+    except Exception:
+        pass
+    return n_threads
+
+
 def compute_adaptive_coefs(
     no_improve_iters: int,
     last_entropy: float,
@@ -425,6 +447,7 @@ def train_stage1(
     patience_limit = patience_iters if (patience_iters is not None and patience_iters > 0) else None
 
     n_workers = resolve_num_workers(preset, cores)
+    torch_threads = _apply_cpu_thread_budget(n_workers)
     rec_mode, rec_apw = load_recommended_config()
     apw = agents_per_worker or rec_apw
     eff_mode, rollout_dev, train_dev = _resolve_devices(device if device != "auto" else rec_mode)
@@ -848,14 +871,17 @@ def train_stage1(
                         )
                 else:
                     n_rescored = env.load_resume_state(resume_env_state, rescore_bfs=bfs_upgraded)
-                    frontier_peak_prog = max(frontier_peak_prog, env.archive_peak_prog)
                     if bfs_upgraded:
                         best_progress = max((c.progress_pct for c in env.archive.cells.values()), default=0.0)
+                        frontier_peak_prog = max(best_progress, env.archive_peak_prog)
                         session_prev_best_prog = best_progress
                         console.print(
                             f"[cyan]BFS map upgraded v{ckpt_bfs_ver} -> v{level_map.bfs_version}; "
-                            f"re-scored {n_rescored} archive cells (PB baseline={best_progress:.2f}%)[/]"
+                            f"re-scored {n_rescored} archive cells (PB baseline={best_progress:.2f}%, "
+                            f"frontier={frontier_peak_prog:.2f}%)[/]"
                         )
+                    else:
+                        frontier_peak_prog = max(frontier_peak_prog, env.archive_peak_prog)
             if best_completion_frames is not None:
                 _activate_speedrun_mode(env, best_completion_frames, None)
             obs = env.reset_all()
@@ -877,13 +903,14 @@ def train_stage1(
                         obs = env.resize_workers(target_workers, current_obs=obs)
                         n_workers = env.num_workers
                         n_envs = env.num_envs
+                        torch_threads = _apply_cpu_thread_budget(n_workers)
                         if cfg_preset:
                             preset = cfg_preset
                         rescale_count += 1
                         cpu_tracker.sample()  # prime any newly spawned workers
                         console.print(
                             f"[bold cyan][Live Rescale][/] workers {old_w} -> {n_workers} "
-                            f"({old_envs} -> {n_envs} agents)"
+                            f"({old_envs} -> {n_envs} agents, torch_threads={torch_threads})"
                         )
 
                 # Adaptive plateau entropy & curiosity boost (pre-completion only; Speedrun Mode stays sharp)

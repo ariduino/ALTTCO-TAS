@@ -29,7 +29,7 @@ from .config import (
     WORK_DIR,
 )
 
-BFS_VERSION = 3
+BFS_VERSION = 4
 
 # Scene ID -> canonical ordering used in observation vector
 SPECIAL_TYPE_ORDER = [
@@ -215,22 +215,40 @@ def build_bfs_distance_map(level_data: dict[str, Any]) -> dict[str, Any]:
     for cx, cy in terrain:
         solid[cy - min_cy, cx - min_cx] = 1
 
-    # Build standable surface mask (terrain + freezable water_block + cloud_block) and spring mask
+    # Build standable surface mask (terrain + freezable water_block + horizontal cloud_block) and spring mask
     standable = solid.copy()
+    cloud_mask = np.zeros((height, width), dtype=np.uint8)
     spring_mask = np.zeros((height, width), dtype=np.uint8)
     for st in level_data.get("special_tiles", []):
         sgx, sgy = st["cx"] - min_cx, st["cy"] - min_cy
         if 0 <= sgx < width and 0 <= sgy < height:
-            if st["scene_id"] in (2, 5):
+            if st["scene_id"] == 2:
+                standable[sgy, sgx] = 1
+            elif st["scene_id"] == 5:
+                cloud_mask[sgy, sgx] = 1
                 standable[sgy, sgx] = 1
             elif st["scene_id"] == 6:
                 spring_mask[sgy, sgx] = 1
 
+    # BFS v4: 1-tile-wide vertical cloud_block barrier walls (stacked vertically with no
+    # horizontal cloud ledge neighbor) cannot be climbed like ladders — remove them from
+    # standable surfaces, and never create a launch pad inside a stacked cloud tile.
+    cloud_up = np.zeros_like(cloud_mask)
+    cloud_dn = np.zeros_like(cloud_mask)
+    cloud_lt = np.zeros_like(cloud_mask)
+    cloud_rt = np.zeros_like(cloud_mask)
+    cloud_up[1:, :] = cloud_mask[:-1, :]
+    cloud_dn[:-1, :] = cloud_mask[1:, :]
+    cloud_lt[:, 1:] = cloud_mask[:, :-1]
+    cloud_rt[:, :-1] = cloud_mask[:, 1:]
+    vertical_cloud_wall = (cloud_mask == 1) & ((cloud_up == 1) | (cloud_dn == 1)) & (cloud_lt == 0) & (cloud_rt == 0)
+    standable[vertical_cloud_wall] = 0
+
     # Exact launch-pad jump envelopes: a player can only jump upward from air cells
-    # directly above standable surfaces (terrain, water_block, cloud_block), never
-    # borrowing sideways jump support from ledges or walls.
+    # directly above standable surfaces (terrain, water_block, horizontal cloud_block),
+    # never from inside solid terrain or stacked cloud_block walls.
     launch_pad = np.zeros((height, width), dtype=np.uint8)
-    launch_pad[:-1, :] = (standable[1:, :] == 1) & (solid[:-1, :] == 0)
+    launch_pad[:-1, :] = (standable[1:, :] == 1) & (solid[:-1, :] == 0) & (cloud_mask[:-1, :] == 0)
 
     # Spring boost envelope: 80 px spring = 10 tiles (+1 margin)
     spring_boost = np.zeros((height, width), dtype=np.uint8)

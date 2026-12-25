@@ -21,6 +21,7 @@ from .config import (
 )
 
 OVERLAY_META_PATH = GAME_ML_DIR / ".tas_sync_meta.json"
+PROJECT_PATCH_VERSION = 2
 
 
 def compute_dir_manifest(root: Path) -> dict[str, str]:
@@ -75,6 +76,19 @@ def _patch_project_godot(path: Path) -> None:
             'window/stretch/mode="canvas_items"',
             'window/stretch/mode="canvas_items"\nwindow/dpi/allow_hidpi=false',
         )
+    # Cap Godot's internal WorkerThreadPool to 1 thread per process so N parallel workers
+    # scale linearly (~1 CPU core/worker) instead of spawning 15*N contending kernel threads.
+    if "worker_pool/max_threads=" in text:
+        text = re.sub(
+            r"^worker_pool/max_threads=\d+",
+            "worker_pool/max_threads=1",
+            text,
+            flags=re.MULTILINE,
+        )
+    elif "[threading]" in text:
+        text = text.replace("[threading]", "[threading]\nworker_pool/max_threads=1", 1)
+    else:
+        text = text.rstrip() + "\n\n[threading]\n\nworker_pool/max_threads=1\n"
     path.write_text(text, encoding="utf-8")
 
 
@@ -181,7 +195,7 @@ def sync_game_project(force: bool = False) -> Path:
     if not need_full_copy and OVERLAY_META_PATH.exists():
         try:
             meta = json.loads(OVERLAY_META_PATH.read_text())
-            if meta.get("level_hash") != level_hash:
+            if meta.get("level_hash") != level_hash or int(meta.get("patch_version", 1)) < PROJECT_PATCH_VERSION:
                 need_full_copy = True
         except Exception:
             need_full_copy = True
@@ -202,6 +216,7 @@ def sync_game_project(force: bool = False) -> Path:
             json.dumps(
                 {
                     "level_hash": level_hash,
+                    "patch_version": PROJECT_PATCH_VERSION,
                     "source": str(ALTTCO_DIR),
                 },
                 indent=2,

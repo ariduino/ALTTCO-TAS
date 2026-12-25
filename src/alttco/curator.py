@@ -40,6 +40,9 @@ TAG_CAPS: dict[str, int] = {
 }
 
 PROTECTED_TAGS = {"first_completion", "final_run", "human"}
+# Non-PB, non-completion replays with identical (0.1% progress, route_sig) must beat the
+# prior shortest length by at least this many frames (0.5 s) to avoid plateau clutter.
+MIN_SAME_PROG_IMPROVE_FRAMES = 30
 
 
 def detect_anomalies(
@@ -284,7 +287,8 @@ class RunCurator:
         if not tags and not force_save:
             return None
 
-        # Deduplicate near-identical milestone/anomaly runs during plateaus unless strictly faster or a PB/completion
+        # Deduplicate near-identical milestone/anomaly runs during plateaus unless meaningfully faster
+        # (>= MIN_SAME_PROG_IMPROVE_FRAMES) or a PB/completion/force_save.
         eff_len = (
             int(res["completion_frames"])
             if res["completed"] and res["completion_frames"] is not None
@@ -294,7 +298,7 @@ class RunCurator:
         is_special = force_save or is_pb_prog or is_first_comp or is_pb_fast or res["completed"] or ("final_run" in tags)
         if not is_special:
             prev_best_len = self.seen_prog_routes.get(pr_key)
-            if prev_best_len is not None and eff_len >= prev_best_len:
+            if prev_best_len is not None and eff_len > prev_best_len - MIN_SAME_PROG_IMPROVE_FRAMES:
                 return None
 
         self.seen_action_hashes.add(ah)

@@ -21,8 +21,8 @@ def test_level_inspector_counts_and_bfs():
     }
 
     lm = LevelMap()
-    assert bfs["bfs_version"] == 3
-    assert lm.bfs_version == 3
+    assert bfs["bfs_version"] == 4
+    assert lm.bfs_version == 4
     # Goal distance == 0
     g_dist, _, _ = lm.query_dist_and_grad(info["goal"]["cx"], info["goal"]["cy"])
     assert g_dist == 0.0
@@ -46,6 +46,16 @@ def test_level_inspector_counts_and_bfs():
     ]
     assert route2[0] > trap2_prog
     assert route2[0] < route2[1] < route2[2] < route2[3]
+
+    # Jump-reachability regression #3 (BFS v4): vertical cloud_block wall at x=-80 must score strictly
+    # lower than the real right-side staircase (y=-2288 -> -2352 -> -2384 -> -2408 -> -2416)
+    trap3_prog = lm.progress_pct(lm.query_dist_and_grad(-80.0, -2380.0)[0])
+    route3 = [
+        lm.progress_pct(lm.query_dist_and_grad(px, py)[0])
+        for px, py in [(96.0, -2288.0), (180.0, -2352.0), (164.0, -2384.0), (100.0, -2408.0), (0.0, -2416.0)]
+    ]
+    assert route3[0] > trap3_prog
+    assert route3[0] < route3[1] < route3[2] < route3[3] < route3[4]
 
     # All solid / unreachable cells have finite smooth Euclidean fallback (no inf/nan!)
     assert np.all(np.isfinite(lm.dist_px))

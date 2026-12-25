@@ -33,7 +33,7 @@ from .replay import filter_index_runs, load_index, load_replay
 from .renderer import probe_video, watch_replay
 from .sync import verify_alttco_untouched
 
-app = FastAPI(title="ALTTCO TAS Control Center", version="4.0.0")
+app = FastAPI(title="ALTTCO TAS Control Center", version="5.0.0")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _ckpt_cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -242,7 +242,7 @@ def _start_or_409(**kwargs: Any) -> dict[str, Any]:
 
 @app.get("/api/health")
 def api_health() -> dict[str, Any]:
-    return {"status": "ok", "service": "alttco-tas", "version": "4.0.0", "time": time.time()}
+    return {"status": "ok", "service": "alttco-tas", "version": "5.0.0", "time": time.time()}
 
 
 @app.get("/api/telemetry")
