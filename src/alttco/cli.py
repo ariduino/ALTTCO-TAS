@@ -86,6 +86,11 @@ def cmd_train(
         "--speedrun-fresh-archive/--speedrun-keep-archive",
         help="In speedrun mode, rebuild archive cleanly from Frame-0 climbs",
     ),
+    hidden_dim: Optional[int] = typer.Option(
+        None,
+        "--hidden-dim",
+        help="Policy MLP hidden width (256 or 512 via Net2Net widening)",
+    ),
     no_caffeinate: bool = typer.Option(False, help="Disable caffeinate -i sleep guard"),
     seed: int = typer.Option(42, help="RNG seed"),
 ) -> None:
@@ -112,6 +117,7 @@ def cmd_train(
         seed=seed,
         training_mode=mode,
         speedrun_fresh_archive=speedrun_fresh_archive,
+        hidden_dim=hidden_dim,
     )
     console.print("[bold green]Training complete:[/]", summary)
 
@@ -127,6 +133,11 @@ def cmd_polish(
     preset: str = typer.Option(DEFAULT_PRESET, help="Core preset: max|balanced|quiet"),
     cores: Optional[int] = typer.Option(None, help="Explicit CPU core override"),
     agents_per_worker: int = typer.Option(4, help="SubViewport agents per Godot worker"),
+    segment_polish: bool = typer.Option(
+        True,
+        "--segment-polish/--no-segment-polish",
+        help="Run save-state per-segment TAS polishing + archive prefix injection",
+    ),
     no_caffeinate: bool = typer.Option(False, help="Disable caffeinate -i sleep guard"),
     seed: int = typer.Option(123, help="RNG seed"),
 ) -> None:
@@ -143,6 +154,7 @@ def cmd_polish(
         agents_per_worker=agents_per_worker,
         no_caffeinate=no_caffeinate,
         seed=seed,
+        segment_polish=segment_polish,
     )
     console.print("[bold green]Polish complete:[/]", summary)
 

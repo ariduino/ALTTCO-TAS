@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ALTTCO TAS Control Center v10</title>
+<title>ALTTCO TAS Control Center v11</title>
 <style>
   :root {
     --bg: #080c18;
@@ -607,7 +607,7 @@
 
 <!-- Persistent Top Telemetry & Active Job Bar -->
 <header class="topbar">
-  <div class="brand">ALTTCO <span>TAS</span> Control Center <small>v10</small></div>
+  <div class="brand">ALTTCO <span>TAS</span> Control Center <small>v11</small></div>
   <div class="telem-group">
     <div class="pill pill-job" id="jobPill">IDLE</div>
     <div class="top-goal" id="topGoalWrap">
@@ -797,6 +797,14 @@
             <label>Checkpoint / Resume</label>
             <select id="trResume"><option value="">Fresh start (from scratch)</option></select>
           </div>
+          <div class="form-row full">
+            <label>Policy Width (Net2Net preserves learned weights)</label>
+            <select id="trHiddenDim">
+              <option value="">Auto (keep checkpoint width)</option>
+              <option value="256">256 (Compact)</option>
+              <option value="512">512 (Net2Net High-Capacity)</option>
+            </select>
+          </div>
         </div>
 
         <h2 style="margin-top:4px;">Stop Conditions (first-hit wins; blank = ignore)</h2>
@@ -925,6 +933,9 @@
           <div class="form-row">
             <label>Explicit Cores (blank = preset)</label>
             <input id="plCores" type="number" min="1" max="15" placeholder="auto" />
+          </div>
+          <div class="form-row full">
+            <label class="check-row"><input id="plSegPolish" type="checkbox" checked /> Per-Segment Save-State Polish (~10× faster, seeds archive if phase shifts)</label>
           </div>
         </div>
 
@@ -1939,6 +1950,7 @@ document.getElementById('btnTrainStart').onclick = async () => {
       resume: document.getElementById('trResume').value || null,
       training_mode: document.getElementById('trMode').value || 'standard',
       speedrun_fresh_archive: document.getElementById('trSrFresh').checked,
+      hidden_dim: optNum('trHiddenDim'),
       max_runtime_min: optNum('trMaxMin'),
       max_iterations: optNum('trMaxIters'),
       total_steps: optNum('trMaxSteps'),
@@ -1981,6 +1993,7 @@ document.getElementById('btnPolishStart').onclick = async () => {
       preset: document.getElementById('plPreset').value,
       cores: optNum('plCores'),
       agents_per_worker: Number(document.getElementById('plApw').value || 4),
+      segment_polish: document.getElementById('plSegPolish').checked,
     };
     const job = await api('/api/polish/start', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
     toast(`Polishing started (${job.job_id})`);

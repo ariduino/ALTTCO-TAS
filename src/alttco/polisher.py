@@ -26,12 +26,13 @@ from .config import (
     get_dashboard_config_path,
     get_runs_dir,
     get_runs_index_path,
+    get_segment_seeds_path,
     resolve_num_workers,
 )
 from .curator import RunCurator
 from .ipc import GodotWorker
 from .level_inspector import LevelMap
-from .replay import load_index, load_replay, rle_decode
+from .replay import _atomic_write_json, load_index, load_replay, rle_decode, rle_encode
 
 
 def detect_stall_loops(
@@ -388,6 +389,353 @@ def _start_caffeinate() -> subprocess.Popen | None:
         return None
 
 
+def save_segment_seed_prefix(
+    actions: list[int],
+    tag: str,
+    progress_pct: float,
+    frames: int,
+    max_per_band: int = 2,
+    max_total: int = 20,
+) -> Path:
+    """Persist a faster Frame-0 prefix into segment_seeds.json for Stage 1 archive ingestion."""
+    path = get_segment_seeds_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    items: list[dict[str, Any]] = []
+    if path.exists():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                items = [x for x in raw if isinstance(x, dict)]
+        except Exception:
+            items = []
+    band = max(0, min(9, int(float(progress_pct) // 10.0)))
+    items.append(
+        {
+            "band": band,
+            "progress_pct": round(float(progress_pct), 2),
+            "frames": int(frames),
+            "tag": str(tag),
+            "inputs_rle": rle_encode(actions),
+            "saved_at": time.time(),
+        }
+    )
+    by_band: dict[int, list[dict[str, Any]]] = {}
+    for it in items:
+        b = int(it.get("band", 0))
+        by_band.setdefault(b, []).append(it)
+    pruned: list[dict[str, Any]] = []
+    for b in sorted(by_band.keys()):
+        b_list = sorted(by_band[b], key=lambda x: (int(x.get("frames", 10**9)), -float(x.get("progress_pct", 0.0))))
+        pruned.extend(b_list[:max_per_band])
+    pruned.sort(key=lambda x: (int(x.get("band", 0)), int(x.get("frames", 10**9))))
+    pruned = pruned[:max_total]
+    _atomic_write_json(path, pruned)
+    return path
+
+
+def extract_segments(
+    worker: GodotWorker,
+    actions: list[int],
+    level_map: LevelMap,
+    band_step_pct: float = 10.0,
+) -> list[dict[str, Any]]:
+    """Replay `actions` from Frame 0 and capture save-state snapshots at each progress band boundary."""
+    if not actions:
+        return []
+    st0 = worker.reset([0])[0]
+    blob0 = worker.snapshot(0)
+    boundaries: list[tuple[float, int, bytes, dict[str, Any]]] = [(0.0, 0, blob0, dict(st0))]
+    next_pct = float(band_step_pct)
+    last_st = dict(st0)
+    last_frame = 0
+    best_prog = 0.0
+
+    for f, a in enumerate(actions):
+        st = worker.step([int(a) & 7] * worker.num_agents, repeat=1)[0]
+        last_st = dict(st)
+        last_frame = f + 1
+        dpx, _, _ = level_map.query_dist_and_grad(float(st["x"]), float(st["y"]))
+        prog = 100.0 if st["completed"] else float(level_map.progress_pct(dpx))
+        if prog > best_prog:
+            best_prog = prog
+        if prog >= next_pct and next_pct < 100.0:
+            blob = worker.snapshot(0)
+            boundaries.append((float(next_pct), last_frame, blob, dict(st)))
+            while next_pct <= prog and next_pct < 100.0:
+                next_pct += float(band_step_pct)
+        if st["completed"]:
+            break
+
+    boundaries.append((float(best_prog), last_frame, b"", last_st))
+    segments: list[dict[str, Any]] = []
+    for i in range(len(boundaries) - 1):
+        s_pct, f_start, start_blob, _s_st = boundaries[i]
+        e_pct, f_end, _e_blob, e_st = boundaries[i + 1]
+        seg_frames = f_end - f_start
+        if seg_frames >= 60 and start_blob:
+            segments.append(
+                {
+                    "band": max(0, min(9, int(s_pct // 10.0))),
+                    "start_pct": round(s_pct, 2),
+                    "end_pct": round(e_pct, 2),
+                    "f_start": int(f_start),
+                    "f_end": int(f_end),
+                    "seg_frames": int(seg_frames),
+                    "start_blob": start_blob,
+                    "end_state": dict(e_st),
+                }
+            )
+    return segments
+
+
+def _eval_segment_batch_on_worker(
+    worker: GodotWorker,
+    start_blob: bytes,
+    seg_cands: list[list[int]],
+    level_map: LevelMap,
+    target_pct: float,
+    end_state: dict[str, Any],
+    max_seg_frames: int,
+) -> list[dict[str, Any]]:
+    """Evaluate segment candidates directly from `start_blob` (~10x faster than Frame-0 replay)."""
+    n = worker.num_agents
+    for aid in range(n):
+        worker.restore(aid, start_blob)
+    ex = float(end_state.get("x", 0.0))
+    ey = float(end_state.get("y", 0.0))
+    e_floor = bool(end_state.get("on_floor", False))
+    e_frozen = bool(end_state.get("is_frozen", False))
+
+    done = [i >= len(seg_cands) for i in range(n)]
+    reached_fast = [False] * n
+    fast_frames: list[int | None] = [None] * n
+    reached_exact = [False] * n
+    exact_frames: list[int | None] = [None] * n
+    max_prog = [0.0] * n
+    steps_limit = max(1, min(int(max_seg_frames), max((len(c) for c in seg_cands), default=1)))
+
+    for f in range(steps_limit):
+        acts = bytes(
+            (seg_cands[i][f] & 7) if (i < len(seg_cands) and f < len(seg_cands[i]) and not done[i]) else 0
+            for i in range(n)
+        )
+        states = worker.step(acts, repeat=1)
+        all_done = True
+        for i in range(n):
+            if done[i]:
+                continue
+            st = states[i]
+            dpx, _, _ = level_map.query_dist_and_grad(float(st["x"]), float(st["y"]))
+            prog = 100.0 if st["completed"] else float(level_map.progress_pct(dpx))
+            if prog > max_prog[i]:
+                max_prog[i] = prog
+            hit_target = bool(st["completed"]) or prog >= target_pct
+            if hit_target:
+                if not reached_fast[i]:
+                    reached_fast[i] = True
+                    fast_frames[i] = f + 1
+                is_exact = bool(st["completed"]) or (
+                    abs(float(st["x"]) - ex) <= 20.0
+                    and abs(float(st["y"]) - ey) <= 20.0
+                    and bool(st["on_floor"]) == e_floor
+                    and bool(st["is_frozen"]) == e_frozen
+                )
+                if is_exact:
+                    reached_exact[i] = True
+                    exact_frames[i] = f + 1
+                    done[i] = True
+            if f + 1 >= len(seg_cands[i]):
+                done[i] = True
+            if not done[i]:
+                all_done = False
+        if all_done:
+            break
+
+    return [
+        {
+            "reached_fast": reached_fast[i],
+            "fast_frames": fast_frames[i],
+            "reached_exact": reached_exact[i],
+            "exact_frames": exact_frames[i],
+            "max_progress_pct": max_prog[i],
+        }
+        for i in range(len(seg_cands))
+    ]
+
+
+def polish_segments(
+    workers: list[GodotWorker],
+    pool: concurrent.futures.ThreadPoolExecutor,
+    base_actions: list[int],
+    best_metrics: dict[str, Any],
+    level_map: LevelMap,
+    curator: RunCurator,
+    rng: random.Random,
+    gens_per_seg: int = 6,
+    max_segments: int = 3,
+    population: int = 24,
+    stop_check: Any = None,
+    console: Console | None = None,
+) -> tuple[list[int], dict[str, Any], list[dict[str, Any]], int]:
+    """Run fast save-state per-segment TAS polishing with full-run stitching & archive injection."""
+    if not workers or not base_actions:
+        return base_actions, best_metrics, [], 0
+    apw = workers[0].num_agents
+    n_workers = len(workers)
+    batch_size = n_workers * apw
+    cur_actions = list(base_actions)
+    cur_metrics = dict(best_metrics)
+    saved: list[dict[str, Any]] = []
+    seeds_injected = 0
+
+    segments = extract_segments(workers[0], cur_actions, level_map)
+    target_segs = [s for s in sorted(segments, key=lambda s: -s["seg_frames"]) if s["seg_frames"] >= 120][:max_segments]
+    if not target_segs:
+        return cur_actions, cur_metrics, saved, seeds_injected
+
+    if console:
+        desc = ", ".join(f"B{s['band']}({s['seg_frames']}f)" for s in target_segs)
+        console.print(f"  [cyan]Segment Polish:[/] targeting {len(target_segs)} slowest segment(s): {desc}")
+
+    for seg in target_segs:
+        if stop_check and stop_check():
+            break
+        band = int(seg["band"])
+        f_start = int(seg["f_start"])
+        f_end = int(seg["f_end"])
+        target_pct = float(seg["end_pct"])
+        start_blob: bytes = seg["start_blob"]
+        end_state: dict[str, Any] = seg["end_state"]
+        best_seg_acts = cur_actions[f_start:f_end]
+        best_seg_len = len(best_seg_acts)
+        best_exact_acts: list[int] | None = None
+        best_exact_len = best_seg_len
+        best_fast_acts: list[int] | None = None
+        best_fast_len = best_seg_len
+
+        for _g in range(max(1, int(gens_per_seg))):
+            if stop_check and stop_check():
+                break
+            cands = [_mutate_actions(best_seg_acts, rng) for _ in range(population)]
+            for start in range(0, len(cands), batch_size):
+                sub = cands[start : start + batch_size]
+                futs = []
+                active_chunks: list[list[int]] = []
+                for wid in range(n_workers):
+                    chunk = sub[wid * apw : (wid + 1) * apw]
+                    if not chunk:
+                        break
+                    padded = chunk + [chunk[-1]] * (apw - len(chunk))
+                    futs.append(
+                        (
+                            len(chunk),
+                            pool.submit(
+                                _eval_segment_batch_on_worker,
+                                workers[wid],
+                                start_blob,
+                                padded,
+                                level_map,
+                                target_pct,
+                                end_state,
+                                best_seg_len,
+                            ),
+                        )
+                    )
+                    active_chunks.extend(chunk)
+                offset = 0
+                for real_len, fut in futs:
+                    res_list = fut.result()
+                    for j in range(real_len):
+                        met = res_list[j]
+                        cand_a = active_chunks[offset + j]
+                        if met["reached_exact"] and met["exact_frames"] is not None:
+                            ef = int(met["exact_frames"])
+                            if ef < best_exact_len:
+                                best_exact_len = ef
+                                best_exact_acts = cand_a[:ef]
+                                best_seg_acts = cand_a[:ef]
+                        if met["reached_fast"] and met["fast_frames"] is not None:
+                            ff = int(met["fast_frames"])
+                            if ff < best_fast_len:
+                                best_fast_len = ff
+                                best_fast_acts = cand_a[:ff]
+                    offset += real_len
+
+        stitched_ok = False
+        stitch_src = best_exact_acts if (best_exact_acts and best_exact_len < best_seg_len) else (
+            best_fast_acts if (best_fast_acts and best_fast_len < best_seg_len) else None
+        )
+        if stitch_src is not None:
+            # Path A: Try stitching back into full run across small seam offsets
+            splice_cands: list[list[int]] = []
+            for d in (0, -2, 2, -4, 4):
+                suf_idx = max(f_start + 1, min(len(cur_actions), f_end + d))
+                splice_cands.append(cur_actions[:f_start] + stitch_src + cur_actions[suf_idx:])
+            abort_cap = (
+                int(cur_metrics["completion_frames"])
+                if cur_metrics.get("completed") and cur_metrics.get("completion_frames") is not None
+                else None
+            )
+            padded_sp = (splice_cands + [splice_cands[-1]] * apw)[:apw]
+            sp_res = _eval_batch_on_worker(workers[0], padded_sp, level_map, abort_after_frames=abort_cap)
+            best_sp_act: list[int] | None = None
+            best_sp_met: dict[str, Any] = cur_metrics
+            for j in range(len(splice_cands)):
+                if _is_better(sp_res[j], best_sp_met):
+                    best_sp_met = sp_res[j]
+                    best_sp_act = splice_cands[j]
+            if best_sp_act is not None:
+                cur_res = curator.evaluate_and_curate(
+                    best_sp_act,
+                    iteration=0,
+                    source="polish",
+                    extra_tags=["polished", "segment_polish"],
+                    label=f"Segment Polish B{band}",
+                    force_save=True,
+                )
+                if cur_res is not None:
+                    ent = cur_res["entry"]
+                    verified_met = {
+                        "completed": ent["completed"],
+                        "completion_frames": ent["completion_frames"],
+                        "max_progress_pct": ent["max_progress_pct"],
+                        "peak_progress_frame": best_sp_met["peak_progress_frame"],
+                    }
+                    if _is_better(verified_met, cur_metrics):
+                        cur_actions = (
+                            best_sp_act[: ent["completion_frames"]]
+                            if ent["completed"] and ent["completion_frames"] is not None
+                            else best_sp_act
+                        )
+                        cur_metrics = verified_met
+                        saved.append(ent)
+                        stitched_ok = True
+                        if console:
+                            console.print(
+                                f"  [bold green]seg B{band} STITCHED PB:[/] "
+                                f"DONE {ent['completion_frames']}f ({ent['frame0_seconds']:.3f}s) -> {ent['run_id']}"
+                            )
+                        break  # segment boundaries shifted; return cleanly so outer loop refreshes curve/loops
+
+            # Path B: Freeze-phase-safe archive prefix injection if downstream suffix desynced
+            if not stitched_ok and best_fast_acts is not None and (best_seg_len - best_fast_len) >= 15:
+                pref_full = cur_actions[:f_start] + best_fast_acts
+                save_segment_seed_prefix(
+                    pref_full,
+                    tag=f"seg_b{band}",
+                    progress_pct=target_pct,
+                    frames=len(pref_full),
+                )
+                seeds_injected += 1
+                if console:
+                    console.print(
+                        f"  [yellow]seg B{band} SEED INJECTED:[/] saved {best_seg_len - best_fast_len}f "
+                        f"({(best_seg_len - best_fast_len) / 60.0:.2f}s) -> segment_seeds.json"
+                    )
+
+    return cur_actions, cur_metrics, saved, seeds_injected
+
+
 def polish_replay(
     replay_path: Path | None = None,
     generations: int = 20,
@@ -400,6 +748,7 @@ def polish_replay(
     agents_per_worker: int = 4,
     no_caffeinate: bool = False,
     seed: int = 123,
+    segment_polish: bool = True,
 ) -> dict[str, Any]:
     """Run Stage 2 1-frame Evolutionary TAS Polisher with multi-condition stop rules."""
     console = Console()
@@ -588,6 +937,36 @@ def polish_replay(
                 else:
                     break
 
+            # Save-state per-segment TAS polishing + freeze-phase-safe archive injection (v11)
+            seg_seeds_injected = 0
+            if segment_polish and best_metrics.get("completed") and not stop_requested:
+                seg_actions, seg_metrics, seg_saved, seg_seeds_injected = polish_segments(
+                    workers=workers,
+                    pool=pool,
+                    base_actions=best_actions,
+                    best_metrics=best_metrics,
+                    level_map=level_map,
+                    curator=curator,
+                    rng=rng,
+                    gens_per_seg=6,
+                    max_segments=3,
+                    population=population,
+                    stop_check=lambda: stop_requested,
+                    console=console,
+                )
+                if seg_saved:
+                    best_actions = seg_actions
+                    best_metrics = seg_metrics
+                    improvements += len(seg_saved)
+                    saved_runs.extend(seg_saved)
+                    padded_pb = [best_actions] + [best_actions] * (apw - 1)
+                    pb_eval = _eval_batch_on_worker(
+                        workers[0], padded_pb, level_map, record_curve=True, record_state_trace=True
+                    )[0]
+                    seed_prog_curve = pb_eval.pop("prog_curve", seed_prog_curve)
+                    pb_trace = pb_eval.pop("state_trace", None) or []
+                    loop_candidates = detect_stall_loops(pb_trace)
+
             while stop_reason is None and not stop_requested:
                 # Live mid-polish core rescale check at generation boundary
                 cur_mtime, cur_rev, cfg_cores = _read_dash_cfg()
@@ -750,6 +1129,7 @@ def polish_replay(
         "seed_metrics": base_res,
         "best_metrics": best_metrics,
         "saved_runs": saved_runs,
+        "segment_seeds_injected": seg_seeds_injected,
         "elapsed_s": round(elapsed, 2),
         "stopped_early": stop_requested or (stop_reason not in (None, "max_generations")),
         "stop_reason": stop_reason or "max_generations",

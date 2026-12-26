@@ -40,13 +40,14 @@ from .config import (
     get_metrics_path,
     get_runs_dir,
     get_runs_index_path,
+    get_segment_seeds_path,
     resolve_num_workers,
 )
 from .curator import RunCurator
 from .env import DEFAULT_MAX_ARCHIVE_PREFIX_FRAMES, GodotVecEnv
 from .ipc import GodotWorker
 from .level_inspector import LevelMap
-from .models import ActorCritic, RNDModule, RunningMeanStd
+from .models import ActorCritic, RNDModule, RunningMeanStd, infer_hidden_dim, widen_actor_critic
 from .replay import _atomic_write_json, load_index, load_replay, rle_decode
 from .sync import sync_game_project
 
@@ -288,7 +289,8 @@ def _run_frame0_policy_eval(
     action_repeat: int,
 ) -> dict[str, Any]:
     """Run clean Frame-0 evaluation (agent 0 = greedy argmax, agent 1 = low-temp stochastic)."""
-    model = ActorCritic(OBS_DIM)
+    h_dim = infer_hidden_dim(model_state_cpu)
+    model = ActorCritic(OBS_DIM, hidden=h_dim)
     model.load_state_dict(model_state_cpu)
     model.eval()
     rep = max(1, int(action_repeat))
@@ -451,6 +453,7 @@ def train_stage1(
     async_ppo: bool = True,
     training_mode: str = "standard",
     speedrun_fresh_archive: bool = True,
+    hidden_dim: int | None = None,
 ) -> dict[str, Any]:
     """Run Stage 1 PPO + RND + Go-Explore training with multi-condition stop rules."""
     console = Console()
@@ -507,9 +510,27 @@ def train_stage1(
     level_map = LevelMap()
     curator = RunCurator(level_map=level_map)
 
-    model_train = ActorCritic(OBS_DIM).to(train_dev)
+    # Load checkpoint metadata before building ActorCritic so Net2Net widening works seamlessly
+    ckpt: dict[str, Any] | None = None
+    ckpt_path: Path | None = None
+    ckpt_hidden: int | None = None
+    if resume:
+        ckpt_path = (ckpt_dir / "latest.pt") if resume == "latest" else Path(resume)
+        if not ckpt_path.exists():
+            raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
+        ckpt = torch.load(ckpt_path, map_location=train_dev, weights_only=False)
+        ckpt_hidden = int(ckpt.get("hidden_dim") or infer_hidden_dim(ckpt["model"]))
+        eff_hidden = (
+            max(ckpt_hidden, int(hidden_dim))
+            if (hidden_dim is not None and hidden_dim > 0)
+            else ckpt_hidden
+        )
+    else:
+        eff_hidden = int(hidden_dim) if (hidden_dim is not None and hidden_dim > 0) else 256
+
+    model_train = ActorCritic(OBS_DIM, hidden=eff_hidden).to(train_dev)
     need_separate_roll = async_ppo or (rollout_dev != train_dev)
-    model_roll = ActorCritic(OBS_DIM).to(rollout_dev) if need_separate_roll else model_train
+    model_roll = ActorCritic(OBS_DIM, hidden=eff_hidden).to(rollout_dev) if need_separate_roll else model_train
     if need_separate_roll:
         model_roll.load_state_dict({k: v.to(rollout_dev) for k, v in model_train.state_dict().items()})
     rnd = RNDModule(OBS_DIM).to(train_dev)
@@ -530,17 +551,35 @@ def train_stage1(
     ckpt_bfs_ver = level_map.bfs_version
     bfs_upgraded = False
     snapshot_upgraded = False
+    widened_from: int | None = None
 
     # Resume from checkpoint
-    if resume:
-        ckpt_path = (ckpt_dir / "latest.pt") if resume == "latest" else Path(resume)
-        if not ckpt_path.exists():
-            raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
-        ckpt = torch.load(ckpt_path, map_location=train_dev, weights_only=False)
-        model_train.load_state_dict(ckpt["model"])
+    if ckpt is not None and ckpt_path is not None and ckpt_hidden is not None:
+        if eff_hidden > ckpt_hidden:
+            widened_from = ckpt_hidden
+            widened_sd = widen_actor_critic(ckpt["model"], new_hidden=eff_hidden, noise_std=1e-4, seed=seed)
+            old_m = ActorCritic(OBS_DIM, hidden=ckpt_hidden).to(train_dev)
+            old_m.load_state_dict(ckpt["model"])
+            old_m.eval()
+            model_train.load_state_dict(widened_sd)
+            model_train.eval()
+            with torch.no_grad():
+                probe_obs = torch.randn(16, OBS_DIM, device=train_dev)
+                ol, ov = old_m(probe_obs)
+                nl, nv = model_train(probe_obs)
+                d_logits = float((nl - ol).abs().max().item())
+                d_val = float((nv - ov).abs().max().item())
+            model_train.train()
+            del old_m
+            console.print(
+                f"[bold magenta]Net2Net Widening:[/] ActorCritic {ckpt_hidden} -> {eff_hidden} "
+                f"(parity max|Δlogits|={d_logits:.2e}, max|Δvalue|={d_val:.2e}; fresh opt_ppo, RND/archive preserved)"
+            )
+        else:
+            model_train.load_state_dict(ckpt["model"])
+            opt_ppo.load_state_dict(ckpt["opt_ppo"])
         model_roll.load_state_dict({k: v.to(rollout_dev) for k, v in model_train.state_dict().items()})
         rnd.load_state_dict(ckpt["rnd"])
-        opt_ppo.load_state_dict(ckpt["opt_ppo"])
         opt_rnd.load_state_dict(ckpt["opt_rnd"])
         if ckpt.get("rnd_rms"):
             rnd_rms.load_state_dict(ckpt["rnd_rms"])
@@ -568,7 +607,7 @@ def train_stage1(
         cur_action_repeat = 1 if dedicated_speedrun else int(ckpt.get("action_repeat", cur_action_repeat))
         arch_n = len(resume_env_state.get("archive", [])) if isinstance(resume_env_state, dict) else 0
         console.print(
-            f"[yellow]Resumed from {ckpt_path} at step {start_step:,}, iter {iteration}"
+            f"[yellow]Resumed from {ckpt_path} at step {start_step:,}, iter {iteration}, hidden={eff_hidden}"
             + (
                 f" (upgrading snapshot v{ckpt_snap_ver}->v{SNAPSHOT_VERSION}: purging {arch_n} drifted v2 cells, keeping weights/RND/counts)[/]"
                 if snapshot_upgraded
@@ -710,6 +749,7 @@ def train_stage1(
             "bfs_version": level_map.bfs_version,
             "snapshot_version": SNAPSHOT_VERSION,
             "training_mode": eff_training_mode,
+            "hidden_dim": int(eff_hidden),
             "action_repeat": cur_action_repeat,
             "preset": preset,
             "workers": n_workers,
@@ -1126,10 +1166,49 @@ def train_stage1(
                                                         env.best_split_frames[m_band] = len(pref_s)
                                     except Exception:
                                         pass
+                            # Also merge faster unstitchable segment prefixes saved by v11 Stage 2 Segment Polish
+                            seg_seeds_merged = 0
+                            seg_seeds_path = get_segment_seeds_path()
+                            if seg_seeds_path.exists():
+                                try:
+                                    seg_data = json.loads(seg_seeds_path.read_text(encoding="utf-8"))
+                                    seg_seqs: list[bytes] = []
+                                    for item in (seg_data if isinstance(seg_data, list) else []):
+                                        rle = item.get("inputs_rle")
+                                        if rle:
+                                            seq_b = bytes(rle_decode(rle))
+                                            if seq_b:
+                                                seg_seqs.append(seq_b)
+                                    if seg_seqs:
+                                        snaps = _seed_archive_from_verified_actions(
+                                            seg_seqs, level_map, step_interval_frames=60
+                                        )
+                                        for st_s, blob_s, pref_s, dpx_s, prog_s in snaps:
+                                            if env.archive.maybe_add(
+                                                st_s,
+                                                blob_s,
+                                                pref_s,
+                                                dpx_s,
+                                                prog_s,
+                                                interesting=True,
+                                                best_completion_frames=best_completion_frames,
+                                            ):
+                                                c_s = env.archive.cells.get(env.archive.cell_key(st_s))
+                                                if c_s is not None:
+                                                    c_s.verified_frame0 = True
+                                                seg_seeds_merged += 1
+                                            if prog_s >= 5.0 and len(pref_s) > 0:
+                                                m_band = min(100, int(prog_s // 5.0) * 5)
+                                                prev_sf = env.best_split_frames.get(m_band)
+                                                if prev_sf is None or len(pref_s) < prev_sf:
+                                                    env.best_split_frames[m_band] = len(pref_s)
+                                except Exception:
+                                    pass
                             wf_b0, wf_g0 = env.wavefront_info()
                             console.print(
-                                f"[bold magenta]Dedicated Speedrun Mode (v10 Wavefront):[/] kept {len(env.archive.cells)} archive cells "
-                                f"(merged {merged_n} faster splits from best verified AI run) | "
+                                f"[bold magenta]Dedicated Speedrun Mode (v11 Wavefront):[/] hidden={eff_hidden} | "
+                                f"kept {len(env.archive.cells)} archive cells "
+                                f"(merged {merged_n} PB splits + {seg_seeds_merged} segment seeds) | "
                                 f"active wavefront={wf_b0} (+{wf_g0:.1f}s) | splits={env.split_summary_sec()}"
                             )
             if best_completion_frames is not None:
@@ -1491,6 +1570,7 @@ def train_stage1(
                     "host_cpu_pct": round(host_cpu_pct, 1),
                     "device": eff_mode,
                     "training_mode": eff_training_mode,
+                    "hidden_dim": int(eff_hidden),
                     "splits_sec": env.split_summary_sec(),
                     "wavefront_band": wf_band,
                     "wavefront_gap_sec": round(wf_gap, 2),

@@ -24,6 +24,7 @@ class ActorCritic(nn.Module):
         super().__init__()
         self.obs_dim = obs_dim
         self.act_dim = act_dim
+        self.hidden = int(hidden)
         self.shared = nn.Sequential(
             _ortho_init(nn.Linear(obs_dim, hidden)),
             nn.Tanh(),
@@ -133,3 +134,77 @@ class RNDModule(nn.Module):
             tgt = self.target(obs)
         pred = self.predictor(obs)
         return (pred - tgt).pow(2).mean(dim=-1)
+
+
+def infer_hidden_dim(state_dict: dict[str, torch.Tensor]) -> int:
+    """Infer ActorCritic hidden layer width from its state_dict."""
+    w = state_dict.get("shared.0.weight")
+    if w is None:
+        raise KeyError("state_dict missing 'shared.0.weight'")
+    return int(w.shape[0])
+
+
+def widen_actor_critic(
+    old_sd: dict[str, torch.Tensor],
+    new_hidden: int = 512,
+    noise_std: float = 1e-4,
+    seed: int = 0,
+) -> dict[str, torch.Tensor]:
+    """Function-preserving Net2Net widening of ActorCritic MLP hidden layers.
+
+    Duplicates hidden units while scaling downstream input columns by 1/replication_count
+    so forward(obs) logits & values match the original network exactly (noise_std=0) or
+    within ~1e-3 (noise_std=1e-4 symmetry breaking for duplicated units).
+    """
+    old_h = infer_hidden_dim(old_sd)
+    new_h = int(new_hidden)
+    if new_h < old_h:
+        raise ValueError(f"Cannot shrink ActorCritic from {old_h} to {new_h}")
+    if new_h == old_h:
+        return {k: v.clone() for k, v in old_sd.items()}
+
+    ref_t = old_sd["shared.0.weight"]
+    dev = ref_t.device
+    dtype = ref_t.dtype
+    g = torch.tensor([j % old_h for j in range(new_h)], dtype=torch.long, device=dev)
+    cnt = torch.bincount(g, minlength=old_h).to(dtype=dtype)
+    scale = 1.0 / cnt[g]
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+
+    def _dup_noise(shape: tuple[int, ...], like: torch.Tensor) -> torch.Tensor:
+        if noise_std <= 0.0:
+            return torch.zeros(shape, dtype=like.dtype, device=like.device)
+        return (torch.randn(shape, generator=gen, dtype=torch.float32) * float(noise_std)).to(
+            device=like.device, dtype=like.dtype
+        )
+
+    out: dict[str, torch.Tensor] = {}
+    for k, v in old_sd.items():
+        if k == "shared.0.weight":
+            w = v[g].clone()
+            if new_h > old_h and noise_std > 0.0:
+                w[old_h:] += _dup_noise(tuple(w[old_h:].shape), v)
+            out[k] = w
+        elif k == "shared.0.bias":
+            b = v[g].clone()
+            if new_h > old_h and noise_std > 0.0:
+                b[old_h:] += _dup_noise(tuple(b[old_h:].shape), v)
+            out[k] = b
+        elif k == "shared.2.weight":
+            # Scale columns by 1/replication_count so sum of duplicated inputs is exact
+            w_col = v[:, g] * scale[None, :]
+            w = w_col[g].clone()
+            if new_h > old_h and noise_std > 0.0:
+                w[old_h:] += _dup_noise(tuple(w[old_h:].shape), v)
+            out[k] = w
+        elif k == "shared.2.bias":
+            b = v[g].clone()
+            if new_h > old_h and noise_std > 0.0:
+                b[old_h:] += _dup_noise(tuple(b[old_h:].shape), v)
+            out[k] = b
+        elif k in ("actor.weight", "critic.weight"):
+            out[k] = (v[:, g] * scale[None, :]).clone()
+        else:
+            out[k] = v.clone()
+    return out

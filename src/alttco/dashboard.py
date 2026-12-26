@@ -34,7 +34,7 @@ from .replay import filter_index_runs, load_index, load_replay
 from .renderer import probe_video, watch_replay
 from .sync import verify_alttco_untouched
 
-app = FastAPI(title="ALTTCO TAS Control Center", version="10.0.0")
+app = FastAPI(title="ALTTCO TAS Control Center", version="11.0.0")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
@@ -157,6 +157,7 @@ class AutoPolishConfig(BaseModel):
     max_runtime_min: float | None = None
     patience_gens: int | None = None
     preset: str | None = None
+    segment_polish: bool = True
 
 
 class TrainStartRequest(BaseModel):
@@ -182,6 +183,7 @@ class TrainStartRequest(BaseModel):
     seed: int = 42
     training_mode: str = "standard"  # "standard" | "speedrun"
     speedrun_fresh_archive: bool = True
+    hidden_dim: int | None = None
     auto_polish: AutoPolishConfig | None = None
 
 
@@ -195,6 +197,7 @@ class PolishStartRequest(BaseModel):
     preset: str = DEFAULT_PRESET
     cores: int | None = None
     agents_per_worker: int = 4
+    segment_polish: bool = True
     seed: int = 123
 
 
@@ -288,7 +291,7 @@ def api_health(request: Request) -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "alttco-tas",
-        "version": "10.0.0",
+        "version": "11.0.0",
         "lan_ip": lan_ip,
         "lan_monitor_url": f"http://{lan_ip}:{port}/monitor" if lan_ip else None,
         "time": time.time(),
@@ -613,6 +616,8 @@ def api_train_start(req: TrainStartRequest) -> dict[str, Any]:
     )
     if req.no_caffeinate:
         args.append("--no-caffeinate")
+    if req.hidden_dim is not None and int(req.hidden_dim) > 0:
+        args.extend(["--hidden-dim", str(int(req.hidden_dim))])
     if req.resume:
         if req.resume == "latest":
             args.extend(["--resume", "latest"])
@@ -633,6 +638,7 @@ def api_train_start(req: TrainStartRequest) -> dict[str, Any]:
             "preset": req.auto_polish.preset or req.preset,
             "cores": req.cores,
             "no_caffeinate": req.no_caffeinate,
+            "segment_polish": bool(req.auto_polish.segment_polish),
         }
 
     mode_tag = "Speedrun" if eff_mode == "speedrun" else "Train"
@@ -648,6 +654,7 @@ def api_polish_start(req: PolishStartRequest) -> dict[str, Any]:
         "--population", str(max(2, int(req.population))),
         "--preset", req.preset,
         "--agents-per-worker", str(max(1, int(req.agents_per_worker))),
+        "--segment-polish" if req.segment_polish else "--no-segment-polish",
         "--seed", str(int(req.seed)),
     ]
     if req.cores is not None:

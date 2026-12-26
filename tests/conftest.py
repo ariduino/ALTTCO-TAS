@@ -19,6 +19,7 @@ def isolate_mutable_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
     bench_path = tmp_path / "benchmark.json"
     dash_cfg_path = tmp_path / "dashboard_config.json"
     arch_pts_path = tmp_path / "archive_points.json"
+    seg_seeds_path = tmp_path / "segment_seeds.json"
 
     monkeypatch.setenv("ALTTCO_CHECKPOINTS_DIR", str(ckpt_dir))
     monkeypatch.setenv("ALTTCO_RUNS_DIR", str(runs_dir))
@@ -26,6 +27,7 @@ def isolate_mutable_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
     monkeypatch.setenv("ALTTCO_BENCHMARK_PATH", str(bench_path))
     monkeypatch.setenv("ALTTCO_DASHBOARD_CONFIG_PATH", str(dash_cfg_path))
     monkeypatch.setenv("ALTTCO_ARCHIVE_POINTS_PATH", str(arch_pts_path))
+    monkeypatch.setenv("ALTTCO_SEGMENT_SEEDS_PATH", str(seg_seeds_path))
 
     dashboard._ckpt_cache.clear()
     dashboard._archive_ckpt_cache.clear()

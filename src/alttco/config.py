@@ -15,6 +15,7 @@ LEVEL_MAP_PATH = WORK_DIR / "level_map.npz"
 BENCHMARK_PATH = WORK_DIR / "benchmark.json"
 DASHBOARD_CONFIG_PATH = WORK_DIR / "dashboard_config.json"
 ARCHIVE_POINTS_PATH = WORK_DIR / "archive_points.json"
+SEGMENT_SEEDS_PATH = WORK_DIR / "segment_seeds.json"
 
 RUNS_DIR = WORKSPACE_ROOT / "runs"
 RUNS_INDEX_PATH = RUNS_DIR / "index.json"
@@ -60,6 +61,11 @@ def get_dashboard_config_path() -> Path:
 def get_archive_points_path() -> Path:
     env = os.environ.get("ALTTCO_ARCHIVE_POINTS_PATH")
     return Path(env) if env else ARCHIVE_POINTS_PATH
+
+
+def get_segment_seeds_path() -> Path:
+    env = os.environ.get("ALTTCO_SEGMENT_SEEDS_PATH")
+    return Path(env) if env else SEGMENT_SEEDS_PATH
 
 
 def get_renders_dir() -> Path:
