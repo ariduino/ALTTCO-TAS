@@ -178,3 +178,121 @@ def test_v11_dashboard_v11_controls_and_ro():
 
     ok, diff = verify_alttco_untouched()
     assert ok and diff["file_count"] == 421
+
+
+def test_v11_maybe_add_clears_verified_frame0_on_replace():
+    """Verify replacing a verified_frame0=True cell resets verified_frame0 to False."""
+    from alttco.env import GoExploreArchive
+
+    arch = GoExploreArchive(max_cells=16, seed=0)
+    st = {
+        "x": -100.0,
+        "y": -2000.0,
+        "vx": 100.0,
+        "vy": 0.0,
+        "on_floor": True,
+        "is_frozen": False,
+        "active_tiles": {},
+    }
+    assert arch.maybe_add(st, b"old", bytes([2] * 500), 1000.0, 80.0)
+    key = arch.cell_key(st)
+    arch.cells[key].verified_frame0 = True
+    assert arch.cells[key].verified_frame0 is True
+
+    # Faster replacement must reset verified_frame0 so resnap verifies the new prefix
+    assert arch.maybe_add(st, b"fast", bytes([2] * 480), 1000.0, 80.0)
+    assert arch.cells[key].blob == b"fast"
+    assert arch.cells[key].verified_frame0 is False
+
+
+def test_v11_splice_chunking_handles_more_candidates_than_apw(monkeypatch):
+    """Verify polish_segments chunks 5 seam-offset splice candidates cleanly when apw=2."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from alttco import polisher
+
+    lm = LevelMap()
+    actions = [2] * 240
+    best_met = {
+        "completed": True,
+        "completion_frames": 240,
+        "max_progress_pct": 100.0,
+        "peak_progress_frame": 239,
+    }
+    # Force extract_segments to return one synthetic segment and _eval_segment_batch_on_worker to return a faster cand
+    monkeypatch.setattr(
+        polisher,
+        "extract_segments",
+        lambda *a, **kw: [
+            {
+                "band": 0,
+                "start_pct": 0.0,
+                "end_pct": 10.0,
+                "f_start": 0,
+                "f_end": 180,
+                "seg_frames": 180,
+                "start_blob": b"stub",
+                "end_state": {"x": 0.0, "y": 0.0, "on_floor": True, "is_frozen": False},
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        polisher,
+        "_eval_segment_batch_on_worker",
+        lambda worker, blob, cands, *a, **kw: [
+            {
+                "reached_fast": True,
+                "fast_frames": 150,
+                "reached_exact": True,
+                "exact_frames": 150,
+                "max_progress_pct": 10.0,
+            }
+            for _ in cands
+        ],
+    )
+    seen_batches: list[int] = []
+
+    def fake_eval_batch(worker, cands, *a, **kw):
+        seen_batches.append(len(cands))
+        return [
+            {
+                "completed": False,
+                "completion_frames": None,
+                "max_progress_pct": 50.0,
+                "best_dist_px": 1000.0,
+                "peak_progress_frame": 50,
+                "peak_speed": 100.0,
+                "total_frames": len(c),
+                "frames_evaluated": 60,
+            }
+            for c in cands
+        ]
+
+    monkeypatch.setattr(polisher, "_eval_batch_on_worker", fake_eval_batch)
+
+    class FakeWorker:
+        num_agents = 2
+
+    class FakeCurator:
+        def evaluate_and_curate(self, *a, **kw):
+            return None
+
+    import random
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        _acts, _met, _saved, seeds_n = polisher.polish_segments(
+            workers=[FakeWorker()],
+            pool=pool,
+            base_actions=actions,
+            best_metrics=best_met,
+            level_map=lm,
+            curator=FakeCurator(),
+            rng=random.Random(0),
+            gens_per_seg=1,
+            max_segments=1,
+            population=2,
+        )
+    # 5 seam offsets chunked across apw=2 => 3 worker batches (2, 2, 2) with NO IndexError!
+    assert seen_batches == [2, 2, 2]
+    assert seeds_n == 1
+

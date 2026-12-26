@@ -499,6 +499,8 @@ def train_stage1(
     dedicated_speedrun = eff_training_mode == "speedrun"
     if dedicated_speedrun and eval_every_iters > 0:
         eval_every_iters = min(eval_every_iters, 15)
+    if dedicated_speedrun and resnap_every_iters > 0:
+        resnap_every_iters = min(resnap_every_iters, 25)
 
     console.print(
         f"[bold green]Stage 1 PPO Training[/] | mode=[magenta]{eff_training_mode.upper()}[/] | "
@@ -1361,7 +1363,7 @@ def train_stage1(
                     unverified.sort(key=lambda c: (c.progress_pct, c.score), reverse=True)
                     top_to_resnap = [
                         (c.key, bytes(c.action_prefix), float(c.progress_pct))
-                        for c in unverified[:2]
+                        for c in unverified[:4]
                     ]
                     if top_to_resnap:
                         pending_resnap_fut = eval_exec.submit(

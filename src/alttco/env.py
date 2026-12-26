@@ -127,6 +127,7 @@ class GoExploreArchive:
                 existing.progress_pct = max(existing.progress_pct, progress_pct)
                 existing.score = max(existing.score, prio)
                 existing.state = _compact_state(st)
+                existing.verified_frame0 = False
                 return True
             return False
 
@@ -1095,9 +1096,9 @@ class GodotVecEnv:
                     if interesting or cnt == 1 or wants_floor_upgrade or wants_faster_replace:
                         snap_candidates.append((i, st, dpx, prog, interesting))
 
-            # 5% Split PB tracking & bonus in Dedicated Speedrun Mode
+            # 5% Split PB tracking & bonus in Dedicated Speedrun Mode (100% only via verified Frame-0 curator)
             if dedicated_sr and prog >= 5.0 and cur_frame > 0:
-                m_band = min(100, int(prog // 5.0) * 5)
+                m_band = min(95, int(prog // 5.0) * 5)
                 prev_sf = self.best_split_frames.get(m_band)
                 if prev_sf is None or cur_frame < prev_sf:
                     saved_f = (prev_sf - cur_frame) if prev_sf is not None else 0

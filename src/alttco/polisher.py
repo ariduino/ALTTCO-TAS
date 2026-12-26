@@ -676,14 +676,16 @@ def polish_segments(
                 if cur_metrics.get("completed") and cur_metrics.get("completion_frames") is not None
                 else None
             )
-            padded_sp = (splice_cands + [splice_cands[-1]] * apw)[:apw]
-            sp_res = _eval_batch_on_worker(workers[0], padded_sp, level_map, abort_after_frames=abort_cap)
             best_sp_act: list[int] | None = None
             best_sp_met: dict[str, Any] = cur_metrics
-            for j in range(len(splice_cands)):
-                if _is_better(sp_res[j], best_sp_met):
-                    best_sp_met = sp_res[j]
-                    best_sp_act = splice_cands[j]
+            for sp_start in range(0, len(splice_cands), apw):
+                sp_chunk = splice_cands[sp_start : sp_start + apw]
+                padded_sp = sp_chunk + [sp_chunk[-1]] * (apw - len(sp_chunk))
+                sp_res = _eval_batch_on_worker(workers[0], padded_sp, level_map, abort_after_frames=abort_cap)
+                for j in range(len(sp_chunk)):
+                    if _is_better(sp_res[j], best_sp_met):
+                        best_sp_met = sp_res[j]
+                        best_sp_act = sp_chunk[j]
             if best_sp_act is not None:
                 cur_res = curator.evaluate_and_curate(
                     best_sp_act,
