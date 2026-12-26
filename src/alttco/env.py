@@ -303,7 +303,7 @@ class GoExploreArchive:
             return None
         items = list(self.cells.values())
 
-        # Dedicated Speedrun Mode (v10 Tight Adaptive Fast-Cohort + Cross-Boundary Backoff):
+        # Dedicated Speedrun Mode (v12 Tight Adaptive Fast-Cohort + Unfrozen Lead Protection):
         # 55% concentrated on active wavefront gap band, 25% runner-up, 20% broad 10-band pace sampling
         if speedrun_mode:
             if best_completion_frames is not None:
@@ -361,7 +361,7 @@ class GoExploreArchive:
                 lead_prog = max(c.progress_pct for c in active_pool)
                 backoff = [
                     c for c in active_pool
-                    if (lead_prog - 4.0) <= c.progress_pct <= (lead_prog - 1.0)
+                    if (lead_prog - 5.0) <= c.progress_pct <= (lead_prog - 0.5)
                 ]
                 # Cross-boundary backoff: if band entry is thin or right on the boundary, reach back into band b-1!
                 if chosen_band > 0 and (
@@ -386,22 +386,40 @@ class GoExploreArchive:
                                 backoff.append(c)
                                 seen_bo.add(c.key)
                 if backoff:
-                    top_k = sorted(backoff, key=lambda c: (c.progress_pct, -c.visits), reverse=True)[:12]
+                    if any(not c.state.get("is_frozen") for c in backoff):
+                        top_k = sorted(
+                            backoff,
+                            key=lambda c: (0 if not c.state.get("is_frozen") else 1, -c.progress_pct, c.visits),
+                        )[:12]
+                    else:
+                        top_k = sorted(backoff, key=lambda c: (c.progress_pct, -c.visits), reverse=True)[:12]
 
             if not top_k:
-                # Rank strictly within active_pool (fast cohort)
+                # Rank strictly within active_pool (fast cohort) with dedicated unfrozen lead slots
                 by_pace = sorted(active_pool, key=lambda c: (_pace(c), c.progress_pct), reverse=True)[:8]
                 seen_k = {c.key for c in by_pace}
+                unfrozen_lead = [
+                    c
+                    for c in sorted(
+                        (x for x in active_pool if not x.state.get("is_frozen")),
+                        key=lambda c: (c.progress_pct, _pace(c)),
+                        reverse=True,
+                    )
+                    if c.key not in seen_k
+                ][:3]
+                seen_k.update(c.key for c in unfrozen_lead)
                 by_lead = [
                     c
                     for c in sorted(active_pool, key=lambda c: (c.progress_pct, _pace(c)), reverse=True)
                     if c.key not in seen_k
-                ][:4]
-                top_k = by_pace + by_lead
+                ][:2]
+                top_k = by_pace + unfrozen_lead + by_lead
 
             weights = []
             for c in top_k:
                 base = 1.4 if not c.state.get("is_frozen") else 0.75
+                if wavefront_stagnant_iters >= 400 and c.state.get("is_frozen") and c.visits > 300:
+                    base *= 0.1
                 if wavefront_stagnant_iters >= 400 and c.visits > 500:
                     weights.append(max(0.002, base / float(c.visits)))
                 else:

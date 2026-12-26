@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ALTTCO TAS Control Center v11</title>
+<title>ALTTCO TAS Control Center v12</title>
 <style>
   :root {
     --bg: #080c18;
@@ -607,7 +607,7 @@
 
 <!-- Persistent Top Telemetry & Active Job Bar -->
 <header class="topbar">
-  <div class="brand">ALTTCO <span>TAS</span> Control Center <small>v11</small></div>
+  <div class="brand">ALTTCO <span>TAS</span> Control Center <small>v12</small></div>
   <div class="telem-group">
     <div class="pill pill-job" id="jobPill">IDLE</div>
     <div class="top-goal" id="topGoalWrap">
@@ -852,6 +852,7 @@
           <label class="check-row" style="margin-bottom:6px;"><input id="trAutoPol" type="checkbox" /> Automatically run Stage 2 Polish when training finishes naturally (never on manual Stop)</label>
           <label class="check-row" style="margin-bottom:8px;color:var(--good);"><input id="trApOnlyCompleted" type="checkbox" checked /> Only if 100% completion exists (uncheck to allow polishing partial PBs)</label>
           <div class="form-grid">
+            <div class="form-row"><label>Train ↔ Polish Cycles</label><input id="trCycles" type="number" min="1" max="24" value="1" /></div>
             <div class="form-row"><label>Polish Generations</label><input id="trApGens" type="number" min="0" value="20" /></div>
             <div class="form-row"><label>Polish Population</label><input id="trApPop" type="number" min="2" value="24" /></div>
             <div class="form-row"><label>Polish Max Runtime (min)</label><input id="trApMin" type="number" step="0.5" min="0" placeholder="optional" /></div>
@@ -1951,6 +1952,7 @@ document.getElementById('btnTrainStart').onclick = async () => {
       training_mode: document.getElementById('trMode').value || 'standard',
       speedrun_fresh_archive: document.getElementById('trSrFresh').checked,
       hidden_dim: optNum('trHiddenDim'),
+      cycles: Math.max(1, Number(document.getElementById('trCycles').value || 1)),
       max_runtime_min: optNum('trMaxMin'),
       max_iterations: optNum('trMaxIters'),
       total_steps: optNum('trMaxSteps'),

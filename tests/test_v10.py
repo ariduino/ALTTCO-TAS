@@ -163,10 +163,10 @@ def test_v10_dashboard_v10_and_ro():
     """Verify Dashboard v10 version bump, LAN read-only 403 guard, and ALTTCO/ read-only."""
     local_client = TestClient(app)
     health = local_client.get("/api/health").json()
-    assert health["version"] == "11.0.0"
+    assert health["version"] == "12.0.0"
 
     dash_html = local_client.get("/").text
-    assert "ALTTCO TAS Control Center v11" in dash_html
+    assert "ALTTCO TAS Control Center v12" in dash_html
 
     lan_client = TestClient(app, client=("192.168.1.55", 54321))
     assert lan_client.get("/").status_code == 200

@@ -246,6 +246,28 @@ def compute_goal_progress(
     }
 
 
+def _resume_cli_args_for_next_cycle(cli_args: list[str]) -> list[str]:
+    """Rewrite train CLI args for subsequent cyclic iterations: keep archive & resume latest."""
+    out: list[str] = []
+    i = 0
+    saw_resume = False
+    while i < len(cli_args):
+        tok = cli_args[i]
+        if tok == "--speedrun-fresh-archive":
+            out.append("--speedrun-keep-archive")
+            i += 1
+        elif tok == "--resume":
+            out.extend(["--resume", "latest"])
+            saw_resume = True
+            i += 2 if (i + 1) < len(cli_args) else 1
+        else:
+            out.append(tok)
+            i += 1
+    if not saw_resume:
+        out.extend(["--resume", "latest"])
+    return out
+
+
 class JobManager:
     """Singleton orchestrator for background CLI jobs."""
 
@@ -335,6 +357,7 @@ class JobManager:
         label: str = "",
         config: dict[str, Any] | None = None,
         auto_polish: dict[str, Any] | None = None,
+        cycle_plan: dict[str, Any] | None = None,
         enforce_lock: bool = True,
     ) -> dict[str, Any]:
         """Launch `python -m alttco.cli <cli_args>` in its own process group."""
@@ -375,6 +398,7 @@ class JobManager:
                 "ended_at": None,
                 "config": config or {},
                 "auto_polish": auto_polish,
+                "cycle_plan": cycle_plan,
                 "auto_polish_skipped_reason": None,
                 "manual_stop": False,
                 "polish_progress": {},
@@ -436,6 +460,10 @@ class JobManager:
 
         rc = proc.wait()
         chain_polish: dict[str, Any] | None = None
+        cycle_plan: dict[str, Any] | None = None
+        job_kind = ""
+        job_status = ""
+        manual_stopped = False
         skip_reason: str | None = None
         with self._lock:
             j = self._jobs.get(job_id)
@@ -452,11 +480,17 @@ class JobManager:
                     j["status"] = "error"
                     j["error"] = f"Process exited with code {rc}"
 
-                if j["kind"] == "train" and j["auto_polish"]:
-                    if j.get("manual_stop") or j["status"] in ("stopped", "killed"):
+                job_kind = str(j["kind"])
+                job_status = str(j["status"])
+                manual_stopped = bool(j.get("manual_stop") or job_status in ("stopped", "killed"))
+                if j.get("cycle_plan"):
+                    cycle_plan = dict(j["cycle_plan"])
+
+                if job_kind == "train" and j["auto_polish"]:
+                    if manual_stopped:
                         skip_reason = "manual_stop"
                         j["auto_polish_skipped_reason"] = skip_reason
-                    elif j["status"] == "done" and rc == 0:
+                    elif job_status == "done" and rc == 0:
                         chain_polish = dict(j["auto_polish"])
 
             self._procs.pop(job_id, None)
@@ -466,6 +500,43 @@ class JobManager:
 
         if skip_reason == "manual_stop":
             self._append_log(job_id, "[Auto-Polish skipped: training was manually stopped]")
+
+        def _launch_next_train_cycle(plan: dict[str, Any]) -> None:
+            ci = int(plan.get("cycle_index", 1))
+            tc = int(plan.get("total_cycles", 1))
+            if ci >= tc:
+                return
+            next_ci = ci + 1
+            base_label = str(plan.get("base_label") or "Train")
+            next_plan = dict(plan)
+            next_plan["cycle_index"] = next_ci
+            next_args = _resume_cli_args_for_next_cycle(list(plan["train_cli_args"]))
+            next_ap = dict(plan["auto_polish"]) if plan.get("auto_polish") else None
+            next_cfg = dict(plan["train_config"]) if plan.get("train_config") else None
+            try:
+                chained_tr = self.start_job(
+                    kind="train",
+                    cli_args=next_args,
+                    label=f"{base_label} [Cycle {next_ci}/{tc}]",
+                    config=next_cfg,
+                    auto_polish=next_ap,
+                    cycle_plan=next_plan,
+                )
+                with self._lock:
+                    if job_id in self._jobs:
+                        self._jobs[job_id]["chained_job_id"] = chained_tr["job_id"]
+                self._append_log(
+                    job_id,
+                    f"[Cycle {next_ci}/{tc} launched: {chained_tr['job_id']}]",
+                )
+            except Exception as exc:
+                self._append_log(job_id, f"[Cycle {next_ci}/{tc} failed to launch: {exc}]")
+
+        total_cycles = int(cycle_plan.get("total_cycles", 1)) if cycle_plan else 1
+        cycle_index = int(cycle_plan.get("cycle_index", 1)) if cycle_plan else 1
+        if cycle_plan and total_cycles > 1 and (manual_stopped or job_status != "done" or rc != 0):
+            self._append_log(job_id, "[Cycle sequence stopped]")
+            return
 
         # Chain Stage 2 polish ONLY on natural training completion + gating check
         if chain_polish:
@@ -478,6 +549,8 @@ class JobManager:
                     job_id,
                     "[Auto-Polish skipped: no verified 100% completion exists yet (only_if_completed=true)]",
                 )
+                if cycle_plan and cycle_index < total_cycles:
+                    _launch_next_train_cycle(cycle_plan)
             else:
                 try:
                     args = ["polish"]
@@ -496,11 +569,17 @@ class JobManager:
                     args.append("--segment-polish" if chain_polish.get("segment_polish", True) else "--no-segment-polish")
                     if chain_polish.get("no_caffeinate"):
                         args.append("--no-caffeinate")
+                    pol_label = (
+                        f"Auto-Polish (Cycle {cycle_index}/{total_cycles})"
+                        if total_cycles > 1
+                        else f"Auto-Polish (after {job_id})"
+                    )
                     chained = self.start_job(
                         kind="polish",
                         cli_args=args,
-                        label=f"Auto-Polish (after {job_id})",
+                        label=pol_label,
                         config=chain_polish,
+                        cycle_plan=cycle_plan,
                     )
                     with self._lock:
                         if job_id in self._jobs:
@@ -508,6 +587,15 @@ class JobManager:
                     self._append_log(job_id, f"[Auto-Polish launched: {chained['job_id']}]")
                 except Exception as exc:
                     self._append_log(job_id, f"[Auto-Polish failed to launch: {exc}]")
+        elif (
+            cycle_plan
+            and job_status == "done"
+            and rc == 0
+            and not manual_stopped
+            and cycle_index < total_cycles
+            and job_kind in ("train", "polish")
+        ):
+            _launch_next_train_cycle(cycle_plan)
 
     def stop_job(self, job_id: str) -> dict[str, Any]:
         """Graceful stop: send SIGINT ONLY to the main Python PID so checkpoints/PBs save."""

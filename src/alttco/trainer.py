@@ -1208,7 +1208,7 @@ def train_stage1(
                                     pass
                             wf_b0, wf_g0 = env.wavefront_info()
                             console.print(
-                                f"[bold magenta]Dedicated Speedrun Mode (v11 Wavefront):[/] hidden={eff_hidden} | "
+                                f"[bold magenta]Dedicated Speedrun Mode (v12 Wavefront):[/] hidden={eff_hidden} | "
                                 f"kept {len(env.archive.cells)} archive cells "
                                 f"(merged {merged_n} PB splits + {seg_seeds_merged} segment seeds) | "
                                 f"active wavefront={wf_b0} (+{wf_g0:.1f}s) | splits={env.split_summary_sec()}"

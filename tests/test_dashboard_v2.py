@@ -173,7 +173,7 @@ def test_trainer_and_polisher_stop_conditions():
 def test_dashboard_v2_endpoints_and_managed_stop():
     client = TestClient(app)
 
-    assert client.get("/api/health").json()["version"] == "11.0.0"
+    assert client.get("/api/health").json()["version"] == "12.0.0"
 
     telem = client.get("/api/telemetry")
     assert telem.status_code == 200

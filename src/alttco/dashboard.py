@@ -34,7 +34,7 @@ from .replay import filter_index_runs, load_index, load_replay
 from .renderer import probe_video, watch_replay
 from .sync import verify_alttco_untouched
 
-app = FastAPI(title="ALTTCO TAS Control Center", version="11.0.0")
+app = FastAPI(title="ALTTCO TAS Control Center", version="12.0.0")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
@@ -184,6 +184,7 @@ class TrainStartRequest(BaseModel):
     training_mode: str = "standard"  # "standard" | "speedrun"
     speedrun_fresh_archive: bool = True
     hidden_dim: int | None = None
+    cycles: int = Field(default=1, ge=1, le=24)
     auto_polish: AutoPolishConfig | None = None
 
 
@@ -291,7 +292,7 @@ def api_health(request: Request) -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "alttco-tas",
-        "version": "11.0.0",
+        "version": "12.0.0",
         "lan_ip": lan_ip,
         "lan_monitor_url": f"http://{lan_ip}:{port}/monitor" if lan_ip else None,
         "time": time.time(),
@@ -642,8 +643,27 @@ def api_train_start(req: TrainStartRequest) -> dict[str, Any]:
         }
 
     mode_tag = "Speedrun" if eff_mode == "speedrun" else "Train"
-    label = f"{mode_tag} ({req.preset}{f', {req.cores}c' if req.cores else ''}{', resume' if req.resume else ''})"
-    return _start_or_409(kind="train", cli_args=args, label=label, config=req.model_dump(), auto_polish=ap_cfg)
+    base_label = f"{mode_tag} ({req.preset}{f', {req.cores}c' if req.cores else ''}{', resume' if req.resume else ''})"
+    cycle_plan = None
+    label = base_label
+    if req.cycles > 1:
+        cycle_plan = {
+            "cycle_index": 1,
+            "total_cycles": int(req.cycles),
+            "base_label": base_label,
+            "train_cli_args": list(args),
+            "train_config": req.model_dump(),
+            "auto_polish": dict(ap_cfg) if ap_cfg else None,
+        }
+        label = f"{base_label} [Cycle 1/{req.cycles}]"
+    return _start_or_409(
+        kind="train",
+        cli_args=args,
+        label=label,
+        config=req.model_dump(),
+        auto_polish=ap_cfg,
+        cycle_plan=cycle_plan,
+    )
 
 
 @app.post("/api/polish/start")

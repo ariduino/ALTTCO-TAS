@@ -221,10 +221,10 @@ def test_v9_dashboard_v9_ui_polish_and_ro():
     """Verify Dashboard v9, clean #rnSpeed labels, 100% Cleared map badge, wavefront lead, LAN 403, and ALTTCO/ RO."""
     local_client = TestClient(app)
     health = local_client.get("/api/health").json()
-    assert health["version"] == "11.0.0"
+    assert health["version"] == "12.0.0"
 
     dash_html = local_client.get("/").text
-    assert "ALTTCO TAS Control Center v11" in dash_html
+    assert "ALTTCO TAS Control Center v12" in dash_html
     assert "100% Cleared" in dash_html
     assert "wavefront_fast_lead_pct" in dash_html
     assert "wavefront_fast_lead_sec" in dash_html

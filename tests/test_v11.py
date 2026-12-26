@@ -164,10 +164,10 @@ def test_v11_dashboard_v11_controls_and_ro():
     """Verify Dashboard v11 version bump, Net2Net & Segment Polish UI controls, LAN 403, and ALTTCO/ RO."""
     local_client = TestClient(app)
     health = local_client.get("/api/health").json()
-    assert health["version"] == "11.0.0"
+    assert health["version"] == "12.0.0"
 
     dash_html = local_client.get("/").text
-    assert "ALTTCO TAS Control Center v11" in dash_html
+    assert "ALTTCO TAS Control Center v12" in dash_html
     assert "trHiddenDim" in dash_html
     assert "plSegPolish" in dash_html
     assert "Net2Net High-Capacity" in dash_html
