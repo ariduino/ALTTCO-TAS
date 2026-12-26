@@ -256,8 +256,15 @@ class GoExploreArchive:
                         pruned += 1
         return pruned
 
+    @staticmethod
+    def _effective_cohort_margin(gap_sec: float | None, default_margin_sec: float = 10.0) -> float:
+        """Compute tight adaptive fast-cohort time margin (6-10s) to block slower legacy tracks."""
+        if gap_sec is not None and gap_sec > 0.0:
+            return max(6.0, min(float(default_margin_sec), float(gap_sec) * 0.40))
+        return float(default_margin_sec)
+
     def wavefront_fast_lead(
-        self, band: int | None, margin_sec: float = 18.0
+        self, band: int | None, margin_sec: float = 10.0, gap_sec: float | None = None
     ) -> tuple[float, float]:
         """Return (progress_pct, prefix_sec) of the furthest cell inside the band's fast cohort."""
         if band is None:
@@ -271,9 +278,10 @@ class GoExploreArchive:
         gnd = [c for c in band_cells if c.state.get("on_floor")]
         cand_pool = gnd if gnd else band_cells
         band_min_sec = min(len(c.action_prefix) / float(PHYSICS_HZ) for c in cand_pool)
+        eff_margin = self._effective_cohort_margin(gap_sec, default_margin_sec=margin_sec)
         cohort = [
             c for c in cand_pool
-            if (len(c.action_prefix) / float(PHYSICS_HZ)) <= band_min_sec + margin_sec
+            if (len(c.action_prefix) / float(PHYSICS_HZ)) <= band_min_sec + eff_margin
         ]
         active = cohort if cohort else cand_pool
         lead = max(active, key=lambda c: (c.progress_pct, -len(c.action_prefix)))
@@ -287,13 +295,14 @@ class GoExploreArchive:
         wavefront_band: int | None = None,
         runner_up_band: int | None = None,
         wavefront_stagnant_iters: int = 0,
-        fast_cohort_margin_sec: float = 18.0,
+        fast_cohort_margin_sec: float = 10.0,
+        wavefront_gap_sec: float | None = None,
     ) -> ArchiveCell | None:
         if not self.cells:
             return None
         items = list(self.cells.values())
 
-        # Dedicated Speedrun Mode (v9 Fast-Cohort Wavefront Relay + Approach-Backoff):
+        # Dedicated Speedrun Mode (v10 Tight Adaptive Fast-Cohort + Cross-Boundary Backoff):
         # 55% concentrated on active wavefront gap band, 25% runner-up, 20% broad 10-band pace sampling
         if speedrun_mode:
             if best_completion_frames is not None:
@@ -327,11 +336,15 @@ class GoExploreArchive:
             gnd = [c for c in band_items if c.state.get("on_floor")]
             cand_pool = gnd if gnd else band_items
 
-            # Filter to the Fast Cohort so slow legacy cells never steal by_lead slots!
+            # Filter to the Tight Adaptive Fast Cohort so slower legacy tracks never leak in!
             band_min_sec = min(len(c.action_prefix) / float(PHYSICS_HZ) for c in cand_pool)
+            eff_margin = self._effective_cohort_margin(
+                wavefront_gap_sec if chosen_band == wavefront_band else None,
+                default_margin_sec=fast_cohort_margin_sec,
+            )
             fast_cohort = [
                 c for c in cand_pool
-                if (len(c.action_prefix) / float(PHYSICS_HZ)) <= band_min_sec + fast_cohort_margin_sec
+                if (len(c.action_prefix) / float(PHYSICS_HZ)) <= band_min_sec + eff_margin
             ]
             active_pool = fast_cohort if fast_cohort else cand_pool
 
@@ -342,7 +355,6 @@ class GoExploreArchive:
             if (
                 wavefront_stagnant_iters >= 400
                 and chosen_band == wavefront_band
-                and len(active_pool) >= 2
                 and self.rng.random() < 0.25
             ):
                 lead_prog = max(c.progress_pct for c in active_pool)
@@ -350,6 +362,28 @@ class GoExploreArchive:
                     c for c in active_pool
                     if (lead_prog - 4.0) <= c.progress_pct <= (lead_prog - 1.0)
                 ]
+                # Cross-boundary backoff: if band entry is thin or right on the boundary, reach back into band b-1!
+                if chosen_band > 0 and (
+                    len(active_pool) < 3
+                    or (lead_prog - chosen_band * 10.0) < 2.0
+                    or not backoff
+                ):
+                    prev_cells = bands.get(chosen_band - 1, [])
+                    prev_gnd = [c for c in prev_cells if c.state.get("on_floor")]
+                    prev_pool = prev_gnd if prev_gnd else prev_cells
+                    if prev_pool:
+                        prev_min_sec = min(len(c.action_prefix) / float(PHYSICS_HZ) for c in prev_pool)
+                        seen_bo = {c.key for c in backoff}
+                        for c in prev_pool:
+                            t_c = len(c.action_prefix) / float(PHYSICS_HZ)
+                            if (
+                                c.key not in seen_bo
+                                and t_c <= prev_min_sec + fast_cohort_margin_sec
+                                and t_c <= band_min_sec + 2.0
+                                and (lead_prog - 4.0) <= c.progress_pct <= (lead_prog - 0.25)
+                            ):
+                                backoff.append(c)
+                                seen_bo.add(c.key)
                 if backoff:
                     top_k = sorted(backoff, key=lambda c: (c.progress_pct, -c.visits), reverse=True)[:12]
 
@@ -700,7 +734,7 @@ class GodotVecEnv:
         wf_band, wf_gap, _ru = self.archive.find_wavefront_band(self.best_completion_frames)
         self.last_wavefront_band = wf_band
         self.last_wavefront_gap_sec = round(wf_gap, 2)
-        lead_pct, lead_sec = self.archive.wavefront_fast_lead(wf_band)
+        lead_pct, lead_sec = self.archive.wavefront_fast_lead(wf_band, gap_sec=wf_gap)
         self.last_wavefront_fast_lead_pct = lead_pct
         self.last_wavefront_fast_lead_sec = lead_sec
         return wf_band, float(wf_gap)
@@ -1179,6 +1213,7 @@ class GodotVecEnv:
         if to_reset_by_worker:
             b_weights = self.band_sampling_weights() if dedicated_sr else None
             wf_band: int | None = None
+            wf_gap: float | None = None
             ru_band: int | None = None
             if dedicated_sr:
                 wf_band, wf_gap, ru_band = self.archive.find_wavefront_band(self.best_completion_frames)
@@ -1203,6 +1238,7 @@ class GodotVecEnv:
                             wavefront_band=wf_band,
                             runner_up_band=ru_band,
                             wavefront_stagnant_iters=self.wavefront_stagnant_iters,
+                            wavefront_gap_sec=wf_gap,
                         )
                         if cell is not None:
                             restores_w.append((aid, env_i, cell))

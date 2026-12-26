@@ -213,7 +213,7 @@ def test_v9_polisher_furthest_match_loops_and_big_loop_sweep():
 
     # Big-loop sweep produces deduplicated, valid excised candidates
     sweep = build_big_loop_sweep_candidates(base, test_loops, min_loop_frames=90, top_loops=6, max_candidates=48)
-    assert 5 <= len(sweep) <= 9
+    assert len(sweep) >= 5
     assert all(len(c) < len(base) - 80 for c in sweep)
 
 
@@ -221,10 +221,10 @@ def test_v9_dashboard_v9_ui_polish_and_ro():
     """Verify Dashboard v9, clean #rnSpeed labels, 100% Cleared map badge, wavefront lead, LAN 403, and ALTTCO/ RO."""
     local_client = TestClient(app)
     health = local_client.get("/api/health").json()
-    assert health["version"] == "9.0.0"
+    assert health["version"] == "10.0.0"
 
     dash_html = local_client.get("/").text
-    assert "ALTTCO TAS Control Center v9" in dash_html
+    assert "ALTTCO TAS Control Center v10" in dash_html
     assert "100% Cleared" in dash_html
     assert "wavefront_fast_lead_pct" in dash_html
     assert "wavefront_fast_lead_sec" in dash_html

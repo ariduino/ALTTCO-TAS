@@ -1128,7 +1128,7 @@ def train_stage1(
                                         pass
                             wf_b0, wf_g0 = env.wavefront_info()
                             console.print(
-                                f"[bold magenta]Dedicated Speedrun Mode (v8 Wavefront):[/] kept {len(env.archive.cells)} archive cells "
+                                f"[bold magenta]Dedicated Speedrun Mode (v10 Wavefront):[/] kept {len(env.archive.cells)} archive cells "
                                 f"(merged {merged_n} faster splits from best verified AI run) | "
                                 f"active wavefront={wf_b0} (+{wf_g0:.1f}s) | splits={env.split_summary_sec()}"
                             )

@@ -66,10 +66,11 @@ def detect_stall_loops(
                     if f2 - f1 < min_gap_frames:
                         break
                     x1, y1, _fl1, _fr1, ft1 = state_trace[f1]
+                    ft_ok = (abs(ft1 - ft2) <= 2.0) if fr2 else True
                     if (
                         abs(x1 - x2) <= pos_tol
                         and abs(y1 - y2) <= pos_tol
-                        and abs(ft1 - ft2) <= 2.0
+                        and ft_ok
                     ):
                         if best_f1 is None or f1 < best_f1:
                             best_f1 = f1
@@ -103,8 +104,8 @@ def build_big_loop_sweep_candidates(
     base_actions: list[int],
     loop_candidates: list[tuple[int, int]],
     min_loop_frames: int = 90,
-    top_loops: int = 6,
-    max_candidates: int = 48,
+    top_loops: int = 3,
+    max_candidates: int = 60,
 ) -> list[list[int]]:
     """Build deterministic Gen-0 sweep candidates excising the longest detected stall loops."""
     n = len(base_actions)
@@ -116,7 +117,13 @@ def build_big_loop_sweep_candidates(
     ][:top_loops]
     if not big_loops:
         return []
-    offsets = [(0, 0), (-3, 0), (3, 0), (0, -3), (0, 3), (-3, -3), (3, 3), (-3, 3), (3, -3)]
+    offsets = [
+        (0, 0), (-2, 0), (2, 0), (0, -2), (0, 2),
+        (-4, 0), (4, 0), (0, -4), (0, 4),
+        (-6, 0), (6, 0), (0, -6), (0, 6),
+        (-2, -2), (2, 2), (-4, -4), (4, 4),
+        (-4, 2), (4, -2), (-2, 4), (2, -4),
+    ]
     out: list[list[int]] = []
     seen: set[tuple[int, int]] = set()
     for f1, f2 in big_loops:

@@ -228,10 +228,10 @@ def test_curator_deduplicates_plateau_runs(tmp_path: Path):
 def test_dashboard_v4_cpu_chart_and_v3_resume_compat():
     """Verify Dashboard v4 endpoints/UI, seamless v3 checkpoint resume, and ALTTCO/ read-only."""
     client = TestClient(app)
-    assert client.get("/api/health").json()["version"] == "9.0.0"
+    assert client.get("/api/health").json()["version"] == "10.0.0"
 
     html = client.get("/").text
-    for marker in ("ALTTCO TAS Control Center v9", "svgChartEntropy", "svgChartCpu", "svgChartRam", "legCpu", "legRam", "topCoresInput", "topCoresApply"):
+    for marker in ("ALTTCO TAS Control Center v10", "svgChartEntropy", "svgChartCpu", "svgChartRam", "legCpu", "legRam", "topCoresInput", "topCoresApply"):
         assert marker in html
 
     # Resume read-only from live v3 checkpoints/latest.pt and confirm archive preserved + live untouched

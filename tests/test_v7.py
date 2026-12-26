@@ -172,9 +172,9 @@ def test_v7_video_export_playback_speed(tmp_path: Path):
 def test_v7_dashboard_ui_and_alttco_readonly():
     """Verify Dashboard v7 UI markers (Training Mode + Playback Speed) and ALTTCO/ read-only integrity."""
     client = TestClient(app)
-    assert client.get("/api/health").json()["version"] == "9.0.0"
+    assert client.get("/api/health").json()["version"] == "10.0.0"
     html = client.get("/").text
-    for marker in ("ALTTCO TAS Control Center v9", "trMode", "trSrFresh", "rnSpeed", "Export Playback Speed"):
+    for marker in ("ALTTCO TAS Control Center v10", "trMode", "trSrFresh", "rnSpeed", "Export Playback Speed"):
         assert marker in html
 
     mon_html = client.get("/monitor").text
