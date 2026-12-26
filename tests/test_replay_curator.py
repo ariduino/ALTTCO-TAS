@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from alttco.curator import RunCurator, detect_anomalies
+from alttco.curator import TAG_CAPS, RunCurator, detect_anomalies
 from alttco.level_inspector import LevelMap
 from alttco.replay import rle_decode, rle_encode
 
@@ -62,3 +62,37 @@ def test_curator_saves_verified_run_and_index(tmp_path: Path):
     assert ent["verified"] is True
     assert ent["total_frames"] == len(actions)
     assert "milestone" in ent["tags"]
+
+
+def test_curator_tag_caps_100(tmp_path: Path):
+    assert TAG_CAPS
+    assert all(cap == 100 for cap in TAG_CAPS.values())
+
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    idx_path = runs_dir / "index.json"
+    curator = RunCurator(runs_dir=runs_dir, index_path=idx_path)
+
+    runs = []
+    for i in range(105):
+        fname = f"run_{i:03d}.json"
+        (runs_dir / fname).write_text("{}", encoding="utf-8")
+        runs.append(
+            {
+                "run_id": f"r{i:03d}",
+                "file": fname,
+                "tags": ["milestone"],
+                "completed": False,
+                "completion_frames": None,
+                "max_progress_pct": float(i),
+                "created_at": float(i),
+            }
+        )
+    idx = {"runs": runs}
+    curator._enforce_caps(idx)
+    assert len(idx["runs"]) == 100
+    kept_ids = {r["run_id"] for r in idx["runs"]}
+    assert "r104" in kept_ids
+    assert "r000" not in kept_ids
+    assert not (runs_dir / "run_000.json").exists()
+    assert (runs_dir / "run_104.json").exists()

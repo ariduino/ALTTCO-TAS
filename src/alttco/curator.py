@@ -28,15 +28,15 @@ from .verifier import verify_replay_single_player
 
 # Per-tag retention caps (never drops first_completion, pb_fastest, pb_progress, final_run)
 TAG_CAPS: dict[str, int] = {
-    "milestone": 20,
-    "anomaly_velocity": 10,
-    "anomaly_clip_oob": 10,
-    "anomaly_sequence_break": 10,
-    "anomaly_freeze": 10,
-    "novel_route": 10,
-    "pb_progress": 10,
-    "pb_fastest": 10,
-    "polished": 10,
+    "milestone": 100,
+    "anomaly_velocity": 100,
+    "anomaly_clip_oob": 100,
+    "anomaly_sequence_break": 100,
+    "anomaly_freeze": 100,
+    "novel_route": 100,
+    "pb_progress": 100,
+    "pb_fastest": 100,
+    "polished": 100,
 }
 
 PROTECTED_TAGS = {"first_completion", "final_run", "human"}
@@ -185,7 +185,7 @@ class RunCurator:
 
     def _enforce_caps(self, idx: dict[str, Any]) -> None:
         runs: list[dict[str, Any]] = idx.get("runs", [])
-        if len(runs) <= 40:
+        if len(runs) <= 100:
             return
         keep_ids: set[str] = set()
         # Protect essential runs
